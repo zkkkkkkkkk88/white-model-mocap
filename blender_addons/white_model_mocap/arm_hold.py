@@ -215,10 +215,11 @@ def stabilize_observed_holds(arms, raw_arms, rest, chest, head, capture, trusted
     check_for = clearance._collision_checker(tracks, rest, chest, head, leg_clearance, legs)
     source_start = capture["source_range"][0]
     aperture = capture.get("source_aperture", (0.0, 0.0, 1.0, 1.0))
-    image_legs = [_image_legs(row, capture["source_size"], aperture) for row in capture["samples"]]
+    size = capture.get("analysis_size") or capture["source_size"]
+    image_legs = [_image_legs(row, size, aperture) for row in capture["samples"]]
     ranges = []
     for side in ("L", "R"):
-        observations = [_image_arm(row, side, capture["source_size"], aperture) if reliable else None
+        observations = [_image_arm(row, side, size, aperture) if reliable else None
                         for row, reliable in zip(capture["samples"], trusted_torso, strict=True)]
         upper_part, lower_part = f"upper_arm.{side}", f"forearm.{side}"
         upper, lower = tracks[upper_part], tracks[lower_part]

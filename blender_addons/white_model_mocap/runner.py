@@ -96,10 +96,17 @@ class CaptureJob:
         self.scratch.cleanup()
 
 
+CAPTURE_ORIENTATIONS = ("auto", "head_left", "head_right")
+
+
 def start(*, toolkit, source, python, packages, model, first, last, body_view="auto", gait_mode="auto",
-          subject_region=None, subject_regions=None):
+          subject_region=None, subject_regions=None, capture_orientation="auto"):
     region = parse_subject_region(subject_region)
     regions = parse_subject_regions(subject_regions)
+    if capture_orientation not in CAPTURE_ORIENTATIONS:
+        raise ValueError("未知的捕捉方向")
+    if capture_orientation != "auto" and (region is None or regions is not None or body_view != "auto"):
+        raise ValueError("横卧定向捕捉需要单人的首帧躯干框和自动躯干朝向")
     if regions is not None and region is not None:
         raise ValueError("单人和双人目标范围不能同时使用")
     if not (toolkit / "assets" / "rig_library" / "library.json").is_file():
@@ -114,7 +121,7 @@ def start(*, toolkit, source, python, packages, model, first, last, body_view="a
     request = {"toolkit": str(toolkit.resolve()), "source": str(source.resolve()),
                "packages": str(packages.resolve()) if packages is not None else "",
                "model": str(model.resolve()), "first": first, "last": last,
-               "body_view": body_view,
+               "body_view": body_view, "capture_orientation": capture_orientation,
                "track_image_motion": body_view == "rear" or gait_mode == "walk", "gait_mode": gait_mode}
     if region is not None:
         request["subject_region"] = region

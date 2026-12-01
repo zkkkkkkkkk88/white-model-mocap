@@ -86,7 +86,7 @@ def stabilize_supported_wrist(arms, shoulders, chests, rest, capture, *,
     report = {"hand": hand, "source_range": list(frames), "status": "skipped"}
     if collision_check is None:
         return arms, dict(report, reason="mesh_clearance_unavailable")
-    size = capture.get("source_size")
+    size = capture.get("analysis_size") or capture.get("source_size")
     if not size:
         return arms, dict(report, reason="source_size_unavailable")
     first = capture["source_range"][0]

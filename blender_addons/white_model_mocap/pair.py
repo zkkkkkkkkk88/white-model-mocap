@@ -13,7 +13,7 @@ from . import motion
 from .observations import MIN_CONFIDENCE
 
 
-ROLES = ("primary", "secondary", "third", "fourth")
+ROLES = ("primary", "secondary", "third", "fourth", "additional")
 SHOULDERS = ("upper_arm_fk.L", "upper_arm_fk.R")
 UP = Vector((0, 0, 1))
 
@@ -22,7 +22,7 @@ def _clip(capture):
     try:
         first, last = capture["source_range"]
         count = capture["source_frame_count"]
-        width, height = capture["source_size"]
+        width, height = capture.get("analysis_size") or capture["source_size"]
         rate = Fraction(capture["fps"])
     except (KeyError, TypeError, ValueError, ZeroDivisionError, OverflowError) as error:
         raise ValueError("双人动捕的源片元数据无效") from error
@@ -158,10 +158,10 @@ def bake_pair(context, *, toolkit, capture, identities, roles, sync_timeline, ga
     if identities[0] == identities[1]:
         raise ValueError("需要填写两个不同的角色身份")
     if (not isinstance(roles, (tuple, list)) or len(roles) != 2
-            or roles[0] == roles[1] or any(role not in ROLES for role in roles)):
-        raise ValueError("双人动捕需要两个不同的白模颜色角色")
+            or (roles[0] == roles[1] and roles[0] != "additional") or any(role not in ROLES for role in roles)):
+        raise ValueError("双人动捕需按色板选角色，仅第五位起可共用紫色")
     if any(rig.type == "ARMATURE" and (rig.get("production_identity") in identities
-                                       or rig.get("production_role") in roles)
+                                       or (rig.get("production_role") != "additional" and rig.get("production_role") in roles))
            for rig in bpy.data.objects):
         raise ValueError("已有白模使用了其中一个角色身份或颜色角色")
     if gait_mode not in motion.GAIT_MODES:

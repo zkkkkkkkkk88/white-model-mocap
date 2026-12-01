@@ -158,7 +158,7 @@ def _filtered_motion(displacements, height, fps):
     return residual * fade[:, None] / height, fade > 0
 
 
-def track_torso_motion(source, samples, first, fps):
+def track_torso_motion(source, samples, first, fps, *, display_size=None):
     """Return source-frame-aligned image residuals and shoulder widths as fractions of frame height.
 
     `up` and `right` hold only local, camera-relative displacement; an unsupported
@@ -174,7 +174,7 @@ def track_torso_motion(source, samples, first, fps):
         skipped = all(video.grab() for _ in range(first))
         ok, frame = video.read() if skipped and samples else (False, None)
         if ok:
-            original_height, original_width = frame.shape[:2]
+            original_width, original_height = display_size or frame.shape[1::-1]
             scale = min(1.0, 960 / max(original_height, original_width))
             width, height = max(1, round(original_width * scale)), max(1, round(original_height * scale))
             if min(width, height) >= 48:

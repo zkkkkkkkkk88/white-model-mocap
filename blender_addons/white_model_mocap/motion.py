@@ -13,6 +13,10 @@ from .arm_clearance import ArmClearance, calibrated_arm_parts
 from .arm_hold import stabilize_observed_holds
 from .arm_observations import filter_rear_arms
 from .arm_stability import arm_rotations, limit_arm_swing, settle_unobserved_arm, stabilize_rear_arm
+from .body_context import (
+    LEG_PARTS, align_observed_knee, guide_non_upright, non_upright_mask, posture_summary,
+    ranges as posture_ranges, retain_leg_observations, retain_observed_leg_bends, torso_evidence,
+)
 from .chains import limit_steps, solve_chain
 from .gait import complete_walk, settle_unobserved_legs
 from .joint_mesh import register_joint_meshes
@@ -118,7 +122,7 @@ def source_torso_lift(capture, rest):
     up = motion.get("up")
     if not isinstance(up, list) or len(up) != len(samples):
         raise ValueError("躯干像素跟踪长度与源帧范围不一致")
-    width, height = capture["source_size"]
+    width, height = capture.get("analysis_size") or capture["source_size"]
     spans = [
         math.hypot((row[11][3] - row[12][3]) * width / height, row[11][4] - row[12][4])
         for row in samples if row is not None and min(row[11][5], row[12][5]) >= MIN_CONFIDENCE
@@ -150,16 +154,24 @@ def _visible_gait_leg(row, side, aperture):
 def solve_tracks(samples, rest, rest_rotations, source_start, rate, source_size, two_bone,
                  body_view="auto", carry_hand="none", aperture=(0.0, 0.0, 1.0, 1.0), yaw_anchors=()):
     rear_view = body_view == "rear"
+    posture = [torso_evidence(row, source_size) for row in samples]
+    review_ranges = []
     if rear_view:
         if not source_size:
             raise ValueError("持续背向模式需要源片画面尺寸，请重新识别源视频")
-        samples = [rear_sample(row, source_size) for row in samples]
+        samples = [None if tilted else rear_sample(row, source_size)
+                   for row, (tilted, _) in zip(samples, posture, strict=True)]
+        review_ranges.extend(posture_ranges(
+            [("unresolved", "non_upright_incompatible_with_rear_view") if tilted else None
+             for tilted, _ in posture], part="torso", source_start=source_start,
+        ))
     frames = [observations(row, source_size, rear_view=rear_view) for row in samples]
-    review_ranges = []
     if not rear_view and source_size:
         review_ranges.extend(guide_partial_hips(frames, samples, source_size, fps=rate, source_start=source_start))
+        review_ranges.extend(guide_non_upright(frames, posture, fps=rate, source_start=source_start))
     if sum(row["torso"] is not None for row in frames) < 2:
-        raise ValueError("躯干可靠帧少于 2 帧，请选择人物清晰可见的单人片段")
+        reason = "。当前持续背向模式不能处理横卧或倒置，请尝试自动模式" if rear_view and review_ranges else ""
+        raise ValueError("躯干可靠帧少于 2 帧，请选择人物清晰可见的单人片段" + reason)
 
     tracks = {}
     trusted = {}
@@ -279,15 +291,32 @@ def write_action(context, rig, controls, capture, rate, body_view="auto", carry_
     rest_rotations = {part: bone.matrix_local.to_quaternion() for part, bone in rest.items()}
     torso_origin = rest["torso"].head_local.copy()
     tracks, review_ranges, trusted = solve_tracks(
-        capture["samples"], rest, rest_rotations, source_start, rate, capture.get("source_size"),
+        capture["samples"], rest, rest_rotations, source_start, rate, capture.get("analysis_size") or capture.get("source_size"),
         two_bone, body_view, carry_hand, capture.get("source_aperture", (0.0, 0.0, 1.0, 1.0)), yaw_anchors,
     )
     lift = source_torso_lift(capture, rest)
+    posture_blocked = non_upright_mask(tracks["torso"], review_ranges, source_start)
+    observed_legs = {part: tracks[part].copy() for part in LEG_PARTS} if any(posture_blocked) else None
+    gait_mode_requested = "none" if gait_mode == "observed" else gait_mode
+    gait_capture = capture
+    if observed_legs is not None and capture.get("image_torso_motion"):
+        motion = capture["image_torso_motion"]
+        gait_capture = {**capture, "image_torso_motion": {**motion, "up": [
+            None if blocked else value for value, blocked in zip(motion["up"], posture_blocked, strict=True)
+        ]}}
     ranges, gait_report, gait_offsets = complete_walk(
-        tracks, trusted, rest, capture, rate, two_bone=two_bone,
-        mode="none" if gait_mode == "observed" else gait_mode, lift=lift,
+        tracks, trusted, rest, gait_capture, rate, two_bone=two_bone,
+        mode="none" if all(posture_blocked) else gait_mode_requested, lift=lift,
     )
     settle_unobserved_legs(tracks, trusted, ranges, source_start, rate)
+    if observed_legs is not None:
+        ranges = retain_leg_observations(tracks, observed_legs, gait_offsets, ranges, gait_report,
+                                         posture_blocked, source_start)
+        gait_report["mode"] = gait_mode_requested
+        review_ranges.extend(posture_ranges(
+            [("unresolved", "non_upright_occluded_leg") if block and not all(trusted[part][i] for part in LEG_PARTS)
+             else None for i, block in enumerate(posture_blocked)], part="legs", source_start=source_start,
+        ))
     review_ranges.extend(ranges)
     offsets = stable_translation([offset + Vector((0, 0, rise))
                                   for offset, rise in zip(gait_offsets, lift, strict=True)], rate)
@@ -313,19 +342,30 @@ def write_action(context, rig, controls, capture, rate, body_view="auto", carry_
         knee_axis = flex_axis(thigh_rest, shin_rest)
         twist = transport_rotation(thigh_rest, shin_rest @ LONG_AXIS).inverted() @ shin_rest
         legs[thigh], legs[shin] = [], []
-        for chest, upper_direction, lower_direction in zip(
+        knee_findings = []
+        for index, (chest, upper_direction, lower_direction) in enumerate(zip(
             tracks["torso"], tracks[thigh], tracks[shin], strict=True,
-        ):
+        )):
             upper = transport_rotation(chest @ thigh_rest, upper_direction)
+            ambiguous = False
+            if posture_blocked[index] and trusted[thigh][index] and trusted[shin][index]:
+                upper, ambiguous = align_observed_knee(upper, lower_direction, knee_axis)
+            knee_findings.append(("unresolved", "tilted_knee_bend_plane_ambiguous") if ambiguous else None)
             direction = hinge_direction(upper, lower_direction, knee_axis,
                                         math.radians(145), math.radians(10))
             legs[thigh].append(upper)
             legs[shin].append(transport_rotation(upper, direction) @ twist)
+        review_ranges.extend(posture_ranges(knee_findings, part=f"knee.{side}", source_start=source_start))
         legs[thigh], legs[shin] = smooth_chain(
             tracks["torso"], legs[thigh], legs[shin], thigh_rest, shin_rest, rate, arm=False,
         )
     if leg_clearance is not None:
+        observed = legs
         legs, ranges = leg_clearance.apply(legs, rest, tracks["torso"], source_start=source_start, fps=rate)
+        protect = [block and all(trusted[part][i] for part in LEG_PARTS)
+                   for i, block in enumerate(posture_blocked)]
+        if any(protect):
+            ranges = retain_observed_leg_bends(legs, observed, ranges, protect, source_start)
         review_ranges.extend(ranges)
     if clearance is not None:
         raw_arms = arms
@@ -509,12 +549,17 @@ def bake(context, *, toolkit, capture, identity, role, sync_timeline, body_view=
             stabilize_arm_holds=stabilize_arm_holds,
         )
         action.name = f"白模动捕_{identity.strip()}_{first:05d}"
+        ranges.extend((capture.get("subject_tracking") or {}).get("landmark_review_ranges", []))
         image_motion = capture.get("image_torso_motion") or {}
+        posture = posture_summary(ranges, gait_report)
+        revision = 18 if stabilize_arm_holds else 15
+        if any(posture.values()):
+            revision = 19
         report = {
             "schema_version": 1, **{k: v for k, v in capture.items()
                                     if k not in ("samples", "image_torso_motion")},
-            "pose_processing": "shot_local_motion_stability_v18" if stabilize_arm_holds
-            else "shot_local_motion_stability_v15",
+            "pose_processing": f"shot_local_motion_stability_v{revision}",
+            "posture_handling": posture,
             "arm_mesh_clearance_checked": clearance is not None,
             "leg_mesh_clearance_checked": leg_clearance is not None,
             "body_view": body_view,

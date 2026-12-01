@@ -13,7 +13,7 @@ from . import motion, pair, runner
 bl_info = {
     "name": "白模动捕",
     "description": "从单目视频本地识别人体动作，并生成白模骨骼动作",
-    "version": (0, 18, 0),
+    "version": (0, 19, 0),
     "blender": (5, 1, 0),
     "location": "3D 视图 > 侧栏 > 白模动捕",
     "category": "Animation",
@@ -24,6 +24,7 @@ _status = None
 _ROLES = (
     ("primary", "第一角色 · 红", ""), ("secondary", "第二角色 · 蓝", ""),
     ("third", "第三角色 · 绿", ""), ("fourth", "第四角色 · 黄", ""),
+    ("additional", "第五位及以后 · 紫", ""),
 )
 
 
@@ -43,6 +44,11 @@ def _redraw(window_manager):
         for area in window.screen.areas:
             if area.type == "VIEW_3D":
                 area.tag_redraw()
+
+
+def _capture_coverage(report):
+    first, last = report["source_range"]
+    return f"识别到 {report['detected_frames']}/{last-first+1} 帧"
 
 
 class WMOCAP_Preferences(bpy.types.AddonPreferences):
@@ -96,6 +102,13 @@ class WMOCAP_Settings(bpy.types.PropertyGroup):
     role: EnumProperty(name="角色配色", items=_ROLES, default="primary")
     second_identity: StringProperty(name="角色 2 ID", default="P02")
     second_role: EnumProperty(name="角色 2 配色", items=_ROLES, default="secondary")
+    capture_orientation: EnumProperty(
+        name="目标姿态",
+        items=(("auto", "自动", "按首帧画面识别"),
+               ("head_left", "横卧，头朝画面左侧", "在首帧框内寻找头在左侧的横卧人物"),
+               ("head_right", "横卧，头朝画面右侧", "在首帧框内寻找头在右侧的横卧人物")),
+        default="auto",
+    )
     body_view: EnumProperty(
         name="躯干朝向",
         items=(
@@ -213,8 +226,8 @@ class WMOCAP_OT_capture(bpy.types.Operator):
             if self._capture_pair:
                 if not self._second_identity or self._second_identity == self._identity:
                     raise ValueError("请填写两个不同的角色 ID")
-                if self._second_role == self._role:
-                    raise ValueError("请为两个角色分别选择不同配色")
+                if self._second_role == self._role and self._role != "additional":
+                    raise ValueError("仅第五位及以后的角色可共用紫色")
                 subject_regions = [_region(settings, prefix) for prefix in ("subject", "second")]
             elif settings.use_subject_region:
                 subject_region = _region(settings, "subject")
@@ -223,6 +236,7 @@ class WMOCAP_OT_capture(bpy.types.Operator):
                 packages=_path(prefs.packages) if prefs.packages.strip() else None,
                 model=_path(prefs.model), first=settings.first, last=settings.last, body_view=self._body_view,
                 gait_mode=self._gait_mode, subject_region=subject_region, subject_regions=subject_regions,
+                capture_orientation=settings.capture_orientation if subject_region and self._body_view == "auto" else "auto",
             )
             self._window_manager = context.window_manager
             self._timer = self._window_manager.event_timer_add(0.25, window=context.window)
@@ -285,7 +299,7 @@ class WMOCAP_OT_capture(bpy.types.Operator):
             context.view_layer.objects.active = rig
         if self._capture_pair:
             details = " · ".join(
-                f"{item['identity']} 缺失 {(item.get('subject_tracking') or {}).get('lost_frames', 0)} 帧"
+                f"{item['identity']} {_capture_coverage(item)}"
                 for item in reports
             )
             _status = ("已生成两套动作", "INFO")
@@ -293,12 +307,9 @@ class WMOCAP_OT_capture(bpy.types.Operator):
             _redraw(context.window_manager)
             return {"FINISHED"}
         review_count = len(report["review_ranges"])
-        _status = (f"已生成动作，{review_count} 段待复核", "INFO" if review_count else "CHECKMARK")
-        lost_frames = (report.get("subject_tracking") or {}).get("lost_frames", 0)
-        if lost_frames:
-            _status = (f"已生成动作，目标丢失 {lost_frames} 帧", "INFO")
-        lost_note = f"目标丢失 {lost_frames} 帧。" if lost_frames else ""
-        self.report({"INFO"}, f"已生成 {report['action']}，可在动作编辑器选择。{lost_note}文本《{report['report_text']}》记录待复核帧段。")
+        coverage = _capture_coverage(report)
+        _status = (f"{coverage}，{review_count} 段待复核", "INFO" if review_count else "CHECKMARK")
+        self.report({"INFO"}, f"已生成 {report['action']}。{coverage}。待复核帧段见《{report['report_text']}》。")
         _redraw(context.window_manager)
         return {"FINISHED"}
 
@@ -381,6 +392,8 @@ class WMOCAP_PT_capture(bpy.types.Panel):
             inputs.prop(settings, "use_subject_region")
             if settings.use_subject_region:
                 _draw_region(inputs, settings, "subject", "首帧的目标躯干范围")
+                if settings.body_view == "auto":
+                    inputs.prop(settings, "capture_orientation")
             inputs.prop(settings, "existing_rig")
             inputs.prop(settings, "identity")
             if not settings.existing_rig:

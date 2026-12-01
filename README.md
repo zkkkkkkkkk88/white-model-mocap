@@ -4,6 +4,16 @@ Blender 插件。从单机位视频提取一人或两人的身体动作，将结
 
 A Blender add-on for local, single-camera body motion capture. It turns video into editable Blender Actions on a compatible mannequin rig, with separate tracks for up to two people. The interface is in Chinese. Running this release requires an existing compatible White Model toolkit.
 
+## v0.19.0 的动作处理
+
+单人在画面中横卧时，框出首帧的肩和髋，在面板的“目标姿态”选择头部位于画面左侧或右侧。自动模式也会在较宽的单人躯干框中试探朝向。插件旋转局部画面进行重检，再将图像点和三维点转回原坐标。不确定身份的帧记录为缺失。即使跟对人物，遮挡和极端透视仍可能导致髋、膝等关节错位。
+
+命令行通过 `--subject-region` 指定该人物的首帧躯干范围，使用 `--capture-orientation head_left` 或 `head_right` 选择方向，省略时为 `auto`。双人同捕沿用各自的首帧框；一个人站立、另一个人横卧时，可针对横卧者单独定向捕捉。
+
+横卧、倾斜或倒置时，插件用连续帧的肩、髋和二维投影核对躯干方向。证据一致才采用倾斜姿态。腿被遮住时，插件在这些帧暂停直立步态补全，并在角色诊断的 `posture_handling` 中列出需要复核的源帧。单目深度和人物与家具的实际接触仍需在制作工程中用原片校准。
+
+插件可直接分析带有有效像素宽高比的恒定帧率视频。检测器按显示比例读取画面，诊断中分别记录原始尺寸 `source_size` 和分析尺寸 `analysis_size`。角色范围继续按画面宽高的百分比填写。多人项目可使用 `additional` 给第五位及以后的角色分配紫色，各人保有自己的骨架和动作。
+
 ## 示例 · Demos
 
 打开[同步对照播放器](https://zkkkkkkkkk88.github.io/white-model-mocap/)，左边是参考视频，右边是白模。

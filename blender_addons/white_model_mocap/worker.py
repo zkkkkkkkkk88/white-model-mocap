@@ -3,6 +3,7 @@
 import argparse
 from contextlib import ExitStack
 from fractions import Fraction
+from itertools import groupby
 import json
 from pathlib import Path
 import sys
@@ -55,7 +56,8 @@ def capture_track(metadata, samples, subject, wrist_guard, request, rate):
     if request.get("track_image_motion") or (request.get("gait_mode") == "auto" and lower_body_mostly_hidden(samples)):
         from image_motion import track_torso_motion
 
-        result["image_torso_motion"] = track_torso_motion(metadata["source"], samples, metadata["source_range"][0], rate)
+        result["image_torso_motion"] = track_torso_motion(metadata["source"], samples, metadata["source_range"][0], rate,
+                                                         display_size=metadata.get("analysis_size"))
     return result
 
 
@@ -69,16 +71,17 @@ def capture(request):
     import mediapipe as mp
     import numpy as np
     from mediapipe.tasks.python import BaseOptions, vision
-    from video_ops import guard, probe
+    from capture_geometry import detector_size
+    from video_ops import probe
 
     source = request["source"]
     info = probe(source)
-    guard(info)
+    width, height = detector_size(info)
     first, last = request["first"], request["last"]
     if not 0 <= first < last < info["frame_count"]:
         raise ValueError(f"源帧范围须包含至少两帧，且位于 0–{info['frame_count'] - 1} 内")
     rate = Fraction(info["video"]["avg_frame_rate"])
-    width, height = (info["video"][key] for key in ("width", "height"))
+    coded_size = (info["video"]["width"], info["video"]["height"])
     subject = None
     dual = None
     regions = request.get("subject_regions")
@@ -112,6 +115,17 @@ def capture(request):
         raise ValueError("OpenCV 无法打开源视频")
 
     tracks = [[] for _ in subjects]
+    orientation = request.get("capture_orientation", "auto")
+    region = request.get("subject_region")
+    probing = False
+    rotated = {}
+    if subject is not None and request.get("body_view", "auto") == "auto":
+        from orientation_seed import choose_orientation, should_probe_orientation
+        from recumbent_detection import RecumbentDetector
+        probing = orientation == "auto" and should_probe_orientation(region, width, height)
+        directions = ("head_left", "head_right") if probing else (orientation,) if orientation != "auto" else ()
+        rotated = {key: RecumbentDetector(region, width, height, rate, key) for key in directions}
+    resolved = None if probing else orientation
     picture_samples = []
     sample_interval = max(1, (last - first + 1) // 16)
     lookup = None
@@ -124,12 +138,23 @@ def capture(request):
             # Leave room for bystanders without making a second detection pass.
             detection_slots = 4 if dual is not None else 2 if subject is not None else 1
             solver = detectors.enter_context(detector(vision.RunningMode.VIDEO, detection_slots))
+            crop_solver = None
+
+            def detect_crop(crop):
+                nonlocal crop_solver
+                if crop_solver is None:
+                    crop_solver = detectors.enter_context(detector(vision.RunningMode.IMAGE, 3))
+                image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))
+                return pose_samples(crop_solver.detect(image))
+
             recovery = None
             previous_ms = -1
             for index in range(first, last + 1):
                 ok, frame = video.read()
                 if not ok:
                     raise ValueError(f"无法解码源帧 {index}")
+                if coded_size != (width, height):
+                    frame = cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
                 if index == first:
                     reduced = cv2.resize(frame, (160, 90), interpolation=cv2.INTER_AREA)
                     gray = cv2.cvtColor(reduced, cv2.COLOR_BGR2GRAY)
@@ -144,10 +169,25 @@ def capture(request):
                 timestamp_ms = max(previous_ms + 1, round((index - first) * 1000 / rate))
                 previous_ms = timestamp_ms
                 detection_frame = cv2.LUT(frame, lookup) if lookup is not None else frame
-                rgb = cv2.cvtColor(detection_frame, cv2.COLOR_BGR2RGB)
-                result = solver.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), timestamp_ms)
-                candidates = pose_samples(result)
-                if dual is not None:
+                candidates = []
+                if resolved not in rotated:
+                    rgb = cv2.cvtColor(detection_frame, cv2.COLOR_BGR2RGB)
+                    result = solver.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), timestamp_ms)
+                    candidates = pose_samples(result)
+                if probing and resolved is None:
+                    native = subject.select(candidates, detection_frame, index)
+                    proposals = {key: tracker.detect(detection_frame, index, detect_crop) for key, tracker in rotated.items()}
+                    resolved = choose_orientation(region, width, height, native.sample if native is not None else None, proposals)
+                    if resolved in rotated:
+                        samples = (proposals[resolved],)
+                    else:
+                        samples = (subject.finish_frame(native if resolved == "upright" else None, index),)
+                        if resolved is None:
+                            # A rejected proposal cannot establish the target's appearance.
+                            rotated = {key: RecumbentDetector(region, width, height, rate, key) for key in rotated}
+                elif resolved in rotated:
+                    samples = (rotated[resolved].detect(detection_frame, index, detect_crop),)
+                elif dual is not None:
                     samples = tuple(track.finish_frame(torso, index) for track, torso in
                                     zip(subjects, dual.select(candidates, detection_frame, index), strict=True))
                 elif subject is None:
@@ -175,7 +215,8 @@ def capture(request):
         video.release()
     metadata = {
         "source": source, "fps": str(rate), "source_frame_count": info["frame_count"],
-        "source_size": [width, height],
+        "source_size": list(coded_size), "analysis_size": [width, height],
+        "sample_aspect_ratio": info["video"].get("sample_aspect_ratio", "1:1"),
         "source_range": [first, last], "source_aperture": picture_aperture(picture_samples, np),
         "model": Path(request["model"]).name,
         "detector_preprocess": "gamma_2_2" if lookup is not None else "none",
@@ -183,6 +224,20 @@ def capture(request):
     }
     captures = [capture_track(metadata, samples, track, wrist_guard, request, rate)
                 for samples, track, wrist_guard in zip(tracks, subjects, wrist_guards, strict=True)]
+    if rotated:
+        capture_result = captures[0]
+        capture_result["orientation_search"] = {"requested": orientation, "selected": resolved}
+        if resolved in rotated or resolved is None:
+            observed = [row is not None for row in tracks[0]]
+            intervals = []
+            for matched, group in groupby(enumerate(observed, first), lambda item: item[1]):
+                indices = [index for index, _ in group]
+                intervals.append({"source_range": [indices[0], indices[-1]], "status": "matched" if matched else "lost"})
+            capture_result["subject_tracking"] = {"region": list(region), "matched_frames": sum(observed),
+                "lost_frames": len(observed)-sum(observed), "masked_recovery_frames": 0, "ranges": intervals}
+            if resolved in rotated:
+                capture_result["subject_tracking"]["landmark_review_ranges"] = rotated[resolved].report().get(
+                    "landmark_review_ranges", [])
     return dict(metadata, subjects=captures) if dual is not None else captures[0]
 
 

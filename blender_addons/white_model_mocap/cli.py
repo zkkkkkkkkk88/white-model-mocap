@@ -48,7 +48,8 @@ def _summary(report):
     result = {key: report[key] for key in fields}
     result.update(review_range_count=len(report["review_ranges"]),
                   detector_preprocess=report.get("detector_preprocess", "none"))
-    for key in ("subject_tracking", "wrist_support", "pair_layout"):
+    for key in ("subject_tracking", "wrist_support", "pair_layout", "pose_processing", "posture_handling",
+                "analysis_size", "sample_aspect_ratio", "orientation_search"):
         if key in report:
             result[key] = report[key]
     holds = [item for item in report["review_ranges"] if item.get("reason") == "observed_arm_hold"]
@@ -64,16 +65,18 @@ def main(argv):
     parser.add_argument("--first", required=True, type=int, help="First zero-based source frame, inclusive")
     parser.add_argument("--last", required=True, type=int, help="Last zero-based source frame, inclusive")
     parser.add_argument("--identity", required=True)
-    parser.add_argument("--role", required=True, choices=("primary", "secondary", "third", "fourth"))
+    parser.add_argument("--role", required=True, choices=pair.ROLES)
     parser.add_argument("--subject-region", metavar="XMIN,YMIN,XMAX,YMAX",
                         help="Optional first-frame target torso rectangle, normalized 0–1 from upper left")
     parser.add_argument("--second-identity", help="Distinct second character ID for a shared capture")
-    parser.add_argument("--second-role", choices=("primary", "secondary", "third", "fourth"),
+    parser.add_argument("--second-role", choices=pair.ROLES,
                         help="Second character palette, defaults to secondary")
     parser.add_argument("--second-subject-region", metavar="XMIN,YMIN,XMAX,YMAX",
                         help="Second character's initial torso rectangle in the same image")
     parser.add_argument("--body-view", choices=motion.BODY_VIEWS, default="auto",
                         help="Use rear only for a shot that stays back-facing")
+    parser.add_argument("--capture-orientation", choices=runner.CAPTURE_ORIENTATIONS, default="auto",
+                        help="For a recumbent target, specify its head side in the image and a --subject-region")
     parser.add_argument("--rear-yaw-keys", default="",
                         help="Optional source-frame:degree rear-view anchors, e.g. 24:20,72:0")
     parser.add_argument("--carry-hand", choices=motion.CARRY_HANDS, default="none",
@@ -112,8 +115,8 @@ def main(argv):
         ):
             parser.error("--second-identity 必须是不同的角色 ID")
         args.second_role = args.second_role or "secondary"
-        if args.second_role == args.role:
-            parser.error("--second-role 必须使用不同配色")
+        if args.second_role == args.role and args.role != "additional":
+            parser.error("--second-role 仅第五位起的角色可共用紫色")
         if (args.target_rig or args.body_view != "auto" or args.rear_yaw_keys
                 or args.carry_hand != "none" or args.forward_bent_hand != "none"
                 or args.arm_swing != 1.0 or args.support_hand != "none" or args.support_frames):
@@ -137,7 +140,7 @@ def main(argv):
     toolkit = args.toolkit.resolve()
     with runner.start(toolkit=toolkit, source=args.source, python=Path(python), packages=args.packages,
                       model=args.model, first=args.first, last=args.last, body_view=args.body_view,
-                      gait_mode=args.gait_mode, subject_region=subject_region,
+                      gait_mode=args.gait_mode, subject_region=subject_region, capture_orientation=args.capture_orientation,
                       subject_regions=subject_regions) as job:
         job.process.wait()
         capture = job.result()

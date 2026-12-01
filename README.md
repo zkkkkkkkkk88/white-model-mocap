@@ -4,6 +4,29 @@ Blender 插件。从单机位视频提取一人或两人的身体动作，将结
 
 A Blender add-on for local, single-camera body motion capture. It turns video into editable Blender Actions on a compatible mannequin rig, with separate tracks for up to two people. The interface is in Chinese. Running this release requires an existing compatible White Model toolkit.
 
+## 地面支撑与人物前后关系（v0.22.0）
+
+双人逐人捕捉可使用一个镜头校准文件。先从原片确定地面、承重部位，记录能看出前后顺序的遮挡帧。在 Blender 的「地面与纵深校准」选择文件，后台命令可使用 `--stage-guide stage.json`。可单独设置 `ground` 或 `depth`。
+
+以下 0–149 源帧示例中，P1 始终至少有一脚着地。P2 从蹲姿过渡到坐地，第 140 帧起由臀部支撑。模板把足端包含在小腿网格内，用 `shin.L`、`shin.R` 指定两侧足端。两者同时列出时，以下沿较低的一侧作为支撑，另一脚可以抬起。给没有确认支撑的角色或区间留空，镜头内的离地位移会随原动作保留并接受地面穿入检查。
+
+```json
+{
+  "schema_version": 1,
+  "source_range": [0, 149],
+  "ground": {"height": 0.0, "supports": {
+    "P1": [{"frames": [0, 149], "parts": ["shin.L", "shin.R"]}],
+    "P2": [{"frames": [0, 139], "parts": ["shin.L", "shin.R"]},
+           {"frames": [140, 149], "parts": ["seat"], "approach": 20}]
+  }},
+  "depth": {"front": "P1", "clearance": 0.015}
+}
+```
+
+`height` 为 Blender 世界 Z 高度。插件生成可编辑的灰色地面，在人物报告的 `stage_calibration` 记录地面对象、支撑误差与纵深校准。复核时让地面和阴影在镜头内可见，比较脚底、座面与人物落点。地面校准还会检查同一人物非相邻部件的表面相交，结果保存在 `pair_surface_review.non_adjacent_surfaces`。
+
+`depth.front` 指靠近模板正视机位（从 −Y 看向 +Y）的人物。插件按两人姿态的网格投影计算整段固定的纵深偏移。若人物在镜头内确实交换前后位置，应分段校准。精确的手部接触与道具需结合拍摄机位另行对照。
+
 ## 遮挡段的人工姿态校正（v0.20.0）
 
 翻滚时，单目动捕可能同时丢失髋、膝和踝。看得出某个膝盖抬起时，可以在同模板的参考工程里摆好转折帧，再将这些姿态写进单人动捕动作。动作报告保留自动检测记录。引导覆盖的帧另行记录，供逐帧复核。这项功能需要人工参考姿态。

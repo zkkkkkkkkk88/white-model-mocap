@@ -10,6 +10,7 @@ import bpy
 ADDONS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ADDONS))
 from white_model_mocap import motion, pair, runner
+from white_model_mocap.stage_guide import load_stage_guide
 
 
 def save_snapshot(path):
@@ -48,7 +49,7 @@ def _summary(report):
     result = {key: report[key] for key in fields}
     result.update(review_range_count=len(report["review_ranges"]),
                   detector_preprocess=report.get("detector_preprocess", "none"))
-    for key in ("subject_tracking", "wrist_support", "pair_mode", "pair_layout", "pair_surface_review",
+    for key in ("subject_tracking", "wrist_support", "pair_mode", "pair_layout", "pair_surface_review", "stage_calibration",
                 "pose_processing", "posture_handling",
                 "analysis_size", "sample_aspect_ratio", "orientation_search", "pose_guide", "clearance_scope"):
         if key in report:
@@ -74,6 +75,7 @@ def main(argv):
                         help="Independent per-person capture (default) or legacy shared detection")
     parser.add_argument("--region-tracks", type=Path,
                         help="JSON with sparse full-body rectangles for two character IDs in source-frame coordinates")
+    parser.add_argument("--stage-guide", type=Path, help="Shot-specific support plane and optional front/back order")
     parser.add_argument("--second-role", choices=pair.ROLES,
                         help="Second character palette, defaults to secondary")
     parser.add_argument("--second-subject-region", metavar="XMIN,YMIN,XMAX,YMAX",
@@ -111,6 +113,9 @@ def main(argv):
     subject_regions = None
     if (args.pair_mode or args.region_tracks) and not use_pair:
         parser.error("--pair-mode 和 --region-tracks 需要 --second-identity")
+    if args.stage_guide and (not use_pair or args.pair_mode == "shared"):
+        parser.error("--stage-guide 需要逐人捕捉的双人镜头")
+    stage = load_stage_guide(args.stage_guide, args.source, args.first, args.last)
     if args.pose_guide and (use_pair or args.target_rig):
         parser.error("--pose-guide 仅用于单人新建骨架")
     try:
@@ -161,6 +166,7 @@ def main(argv):
         _, reports = pair.bake_pair(
             bpy.context, toolkit=toolkit, capture=capture, identities=(args.identity, args.second_identity),
             roles=(args.role, args.second_role), sync_timeline=args.sync_timeline, gait_mode=args.gait_mode,
+            stage_guide=stage,
         )
         summary = {"subjects": [_summary(report) for report in reports]}
     else:

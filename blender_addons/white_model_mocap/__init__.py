@@ -8,12 +8,13 @@ from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 
 from . import motion, pair, runner
+from .stage_guide import load_stage_guide
 
 
 bl_info = {
     "name": "白模动捕",
     "description": "从单目视频本地识别人体动作，并生成白模骨骼动作",
-    "version": (0, 21, 0),
+    "version": (0, 22, 0),
     "blender": (5, 1, 0),
     "location": "3D 视图 > 侧栏 > 白模动捕",
     "category": "Animation",
@@ -91,6 +92,8 @@ class WMOCAP_Settings(bpy.types.PropertyGroup):
     )
     region_tracks: StringProperty(name="移动人物框", subtype="FILE_PATH",
                                   description="可选 JSON 文件，按角色 ID 读取原画面上的全身框")
+    stage_guide: StringProperty(name="地面与纵深校准", subtype="FILE_PATH",
+                                description="本镜头地面高度、各人的支撑区间和可选前后顺序")
     use_subject_region: BoolProperty(
         name="指定目标人物", default=False,
         description="多人镜头中，用所选源片首帧的目标躯干范围指定待跟踪的人物",
@@ -236,7 +239,11 @@ class WMOCAP_OT_capture(bpy.types.Operator):
             subject_region = None
             subject_regions = None
             region_tracks = None
+            self._stage_guide = None
             if self._capture_pair:
+                if settings.pair_mode == "independent" and settings.stage_guide.strip():
+                    self._stage_guide = load_stage_guide(_path(settings.stage_guide), _path(settings.source),
+                                                        settings.first, settings.last)
                 if not self._second_identity or self._second_identity == self._identity:
                     raise ValueError("请填写两个不同的角色 ID")
                 if self._second_role == self._role and self._role != "additional":
@@ -286,7 +293,7 @@ class WMOCAP_OT_capture(bpy.types.Operator):
                 rigs, reports = pair.bake_pair(
                     context, toolkit=self._toolkit, capture=capture, sync_timeline=self._sync_timeline,
                     identities=(self._identity, self._second_identity), roles=(self._role, self._second_role),
-                    gait_mode=self._gait_mode,
+                    gait_mode=self._gait_mode, stage_guide=self._stage_guide,
                 )
                 rig = rigs[0]
             else:
@@ -321,8 +328,14 @@ class WMOCAP_OT_capture(bpy.types.Operator):
                 f"{item['identity']} {_capture_coverage(item)}"
                 for item in reports
             )
-            _status = ("已生成两套动作", "INFO")
-            self.report({"INFO"}, f"已生成两套独立动作。{details}。待复核帧段见各角色诊断文本。")
+            surfaces = reports[0].get("pair_surface_review", {})
+            message = "已生成两套动作"
+            if surfaces.get("status") == "checked":
+                message += f"，两人网格相交 {surfaces['intersecting_frames']} 帧"
+            if any(surfaces.get("non_adjacent_surfaces", {}).values()):
+                message += "，肢体自相交待复核"
+            _status = (message, "INFO")
+            self.report({"INFO"}, f"{message}。{details}。待复核帧段见各角色诊断文本。")
             _redraw(context.window_manager)
             return {"FINISHED"}
         review_count = len(report["review_ranges"])
@@ -404,6 +417,7 @@ class WMOCAP_PT_capture(bpy.types.Panel):
             inputs.prop(settings, "pair_mode")
             if settings.pair_mode == "independent":
                 inputs.prop(settings, "region_tracks")
+                inputs.prop(settings, "stage_guide")
             show_regions = settings.pair_mode == "shared" or not settings.region_tracks.strip()
             inputs.prop(settings, "identity")
             inputs.prop(settings, "role")

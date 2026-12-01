@@ -1,6 +1,7 @@
 """Bake two independently tracked subjects onto a shared white-model stage."""
 
 from fractions import Fraction
+from itertools import combinations
 import json
 import math
 from statistics import median
@@ -12,6 +13,7 @@ from mathutils import Vector
 from . import motion
 from .observations import MIN_CONFIDENCE
 from .pair_placement import hip_paths
+from .stage_guide import validate_stage_guide
 
 
 ROLES = ("primary", "secondary", "third", "fourth", "additional")
@@ -150,7 +152,28 @@ def _stage_pair(context, rigs, reports, layout, simultaneous):
     context.view_layer.update()
 
 
-def _surface_review(context, rigs, first, last):
+def _append_frame(ranges, frame):
+    if ranges and ranges[-1][1] == frame - 1:
+        ranges[-1][1] = frame
+    else:
+        ranges.append([frame, frame])
+
+
+def _self_candidates(rig, objects):
+    from rig_library import PARTS
+
+    identity = rig["production_identity"]
+    parts = {f"{identity}_{name}": part for part, name in PARTS.items()}
+    joints = {frozenset(("head", "torso"))}
+    for side in ("L", "R"):
+        for first, second in (("upper_arm", "forearm"), ("thigh", "shin")):
+            joints.add(frozenset(("torso", f"{first}.{side}")))
+            joints.add(frozenset((f"{first}.{side}", f"{second}.{side}")))
+    return [(a.name, b.name) for a, b in combinations(objects, 2)
+            if a.name in parts and b.name in parts and frozenset((parts[a.name], parts[b.name])) not in joints]
+
+
+def _surface_review(context, rigs, first, last, *, check_self=False):
     """Screen the two staged meshes for intersecting surfaces at each source frame."""
     try:
         from collision_scan import geometry
@@ -166,27 +189,63 @@ def _surface_review(context, rigs, first, last):
     if not all(parts):
         return {"status": "unavailable", "reason": "missing_character_meshes"}
     ranges, pair_counts = [], {}
+    internal = [_self_candidates(rig, group) for rig, group in zip(rigs, parts)] if check_self else []
+    self_ranges = [{names: [] for names in candidates} for candidates in internal]
     count = 0
     for frame in range(first, last + 1):
         context.scene.frame_set(frame + 1)
-        meshes = [[(obj.name, geometry(obj)["tree"]) for obj in group] for group in parts]
-        hits = [(a, b) for a, left in meshes[0] for b, right in meshes[1] if left.overlap(right)]
+        meshes = [{obj.name: geometry(obj)["tree"] for obj in group} for group in parts]
+        hits = [(a, b) for a, left in meshes[0].items() for b, right in meshes[1].items() if left.overlap(right)]
+        for mesh, by_part in zip(meshes, self_ranges):
+            for (a, b), intervals in by_part.items():
+                if mesh[a].overlap(mesh[b]):
+                    _append_frame(intervals, frame)
         if hits:
             count += 1
-            if ranges and ranges[-1][1] == frame - 1:
-                ranges[-1][1] = frame
-            else:
-                ranges.append([frame, frame])
+            _append_frame(ranges, frame)
             for names in hits:
                 pair_counts[names] = pair_counts.get(names, 0) + 1
-    return {
+    report = {
         "status": "checked", "scope": "inter_character_mesh_surfaces_at_source_frames",
         "checked_frames": last - first + 1, "intersecting_frames": count, "source_ranges": ranges,
         "mesh_pairs": [{"objects": list(names), "frames": total} for names, total in sorted(pair_counts.items())],
     }
+    if check_self:
+        report["non_adjacent_surfaces"] = {
+            rig["production_identity"]: [{"objects": list(names), "source_ranges": intervals}
+                                         for names, intervals in hits.items() if intervals]
+            for rig, hits in zip(rigs, self_ranges)
+        }
+    return report
 
 
-def _stage_independent(context, rigs, reports, subjects, clip):
+def _make_ground(context, rigs, first, last, height):
+    """Place a renderable, editable floor under the complete shot."""
+    bounds = []
+    for frame in range(first + 1, last + 2):
+        context.scene.frame_set(frame)
+        bounds.extend(tuple(rig.matrix_world @ rig.pose.bones["torso"].head) for rig in rigs)
+    # Leave space on each side for limbs, projected shadows and camera framing.
+    padding = 4 * max(rig.dimensions.length for rig in rigs)
+    left = min(p[0] for p in bounds) - padding
+    right = max(p[0] for p in bounds) + padding
+    front = min(p[1] for p in bounds) - padding
+    back = max(p[1] for p in bounds) + padding
+    mesh = bpy.data.meshes.new("白模地面")
+    mesh.from_pydata([(left, front, height), (right, front, height),
+                      (right, back, height), (left, back, height)], [], [(0, 1, 2, 3)])
+    mesh.update()
+    floor = bpy.data.objects.new("白模动捕_地面", mesh)
+    context.scene.collection.objects.link(floor)
+    material = bpy.data.materials.new("白模动捕_浅灰地面")
+    material.diffuse_color = (0.52, 0.52, 0.52, 1.0)
+    material.roughness = 0.9
+    mesh.materials.append(material)
+    floor["white_model_mocap_ground"] = True
+    return floor.name
+
+
+def _stage_independent(context, rigs, reports, subjects, clip, stage_guide=None):
     first, last, _, width, height, rate = clip
     scene = context.scene
     scene.frame_set(first + 1)
@@ -229,7 +288,17 @@ def _stage_independent(context, rigs, reports, subjects, clip):
                 rig.location += delta
                 rig.keyframe_insert(data_path="location", frame=n + 1, group="Source hip translation")
 
-    surfaces = _surface_review(context, rigs, first, last)
+    ground = (stage_guide or {}).get("ground")
+    depth = (stage_guide or {}).get("depth")
+    support_results = {}
+    if ground is not None:
+        from .pair_ground import apply_ground
+        support_results = apply_ground(context, rigs, first, last, ground)
+    if depth is not None:
+        from .pair_depth import apply_depth
+        depth_result = apply_depth(context, rigs, first, last, depth)
+    floor = _make_ground(context, rigs, first, last, ground["height"]) if ground is not None else None
+    surfaces = _surface_review(context, rigs, first, last, check_self=ground is not None)
     for index, (rig, report) in enumerate(zip(rigs, reports, strict=True)):
         info = {k: v for k, v in evidence.items() if k not in ("gaps", "observed_hip_frames")}
         if paths is not None:
@@ -254,13 +323,21 @@ def _stage_independent(context, rigs, reports, subjects, clip):
             "ground_height": "uncalibrated",
             "inter_character_contacts": "manual",
         }
+        if stage_guide is not None:
+            report["stage_calibration"] = {"guide": stage_guide}
+            if ground is not None:
+                report["stage_calibration"].update(ground=support_results[rig["production_identity"]], floor_object=floor)
+                report["pair_layout"]["ground_height"] = ground["height"]
+            if depth is not None:
+                report["stage_calibration"]["depth"] = depth_result
+                report["pair_layout"]["depth"] = depth_result["method"]
         note = bpy.data.texts[report["report_text"]]
         note.clear()
         note.write(json.dumps(report, ensure_ascii=False, indent=2))
     context.view_layer.update()
 
 
-def bake_pair(context, *, toolkit, capture, identities, roles, sync_timeline, gait_mode="auto"):
+def bake_pair(context, *, toolkit, capture, identities, roles, sync_timeline, gait_mode="auto", stage_guide=None):
     """Bake two new template rigs, rolling back both if either fails."""
     if (not isinstance(identities, (tuple, list)) or len(identities) != 2
             or any(not isinstance(name, str) or not name.strip() for name in identities)):
@@ -279,6 +356,10 @@ def bake_pair(context, *, toolkit, capture, identities, roles, sync_timeline, ga
         raise ValueError(f"不支持的下肢补全模式 {gait_mode}")
 
     clip = _clip(capture)
+    if stage_guide is not None:
+        validate_stage_guide(stage_guide, *clip[:2])
+        if capture.get("pair_mode") != "independent":
+            raise ValueError("地面与纵深校准需要匹配同一镜头的逐人捕捉")
     subjects, layout, simultaneous = _opening_layout(capture, clip)
     scene = context.scene
     frame = scene.frame_current, scene.frame_subframe
@@ -294,7 +375,7 @@ def bake_pair(context, *, toolkit, capture, identities, roles, sync_timeline, ga
         ]
         rigs, reports = zip(*baked, strict=True)
         if capture.get("pair_mode") == "independent":
-            _stage_independent(context, rigs, reports, subjects, clip)
+            _stage_independent(context, rigs, reports, subjects, clip, stage_guide)
         else:
             _stage_pair(context, rigs, reports, layout, simultaneous)
         return rigs, reports

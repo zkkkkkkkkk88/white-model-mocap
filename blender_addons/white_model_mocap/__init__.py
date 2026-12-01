@@ -13,7 +13,7 @@ from . import motion, pair, runner
 bl_info = {
     "name": "白模动捕",
     "description": "从单目视频本地识别人体动作，并生成白模骨骼动作",
-    "version": (0, 20, 0),
+    "version": (0, 21, 0),
     "blender": (5, 1, 0),
     "location": "3D 视图 > 侧栏 > 白模动捕",
     "category": "Animation",
@@ -80,9 +80,17 @@ class WMOCAP_Settings(bpy.types.PropertyGroup):
     last: IntProperty(name="源结束帧", min=0,
                       description="包含结束帧。每次生成同一镜头内的一段动作")
     capture_pair: BoolProperty(
-        name="同时捕捉两人", default=False,
+        name="双人捕捉", default=False,
         description="指定两个人在首帧的躯干范围，分别生成两套白模与动作",
     )
+    pair_mode: EnumProperty(
+        name="双人模式",
+        items=(("independent", "逐人捕捉", "每个人使用独立的局部画面和检测器"),
+               ("shared", "全画面同捕", "使用同一个检测器处理两人")),
+        default="independent",
+    )
+    region_tracks: StringProperty(name="移动人物框", subtype="FILE_PATH",
+                                  description="可选 JSON 文件，按角色 ID 读取原画面上的全身框")
     use_subject_region: BoolProperty(
         name="指定目标人物", default=False,
         description="多人镜头中，用所选源片首帧的目标躯干范围指定待跟踪的人物",
@@ -227,12 +235,16 @@ class WMOCAP_OT_capture(bpy.types.Operator):
             self._sync_timeline = settings.sync_timeline and not use_existing
             subject_region = None
             subject_regions = None
+            region_tracks = None
             if self._capture_pair:
                 if not self._second_identity or self._second_identity == self._identity:
                     raise ValueError("请填写两个不同的角色 ID")
                 if self._second_role == self._role and self._role != "additional":
                     raise ValueError("仅第五位及以后的角色可共用紫色")
-                subject_regions = [_region(settings, prefix) for prefix in ("subject", "second")]
+                if settings.pair_mode == "independent" and settings.region_tracks.strip():
+                    region_tracks = _path(settings.region_tracks)
+                else:
+                    subject_regions = [_region(settings, prefix) for prefix in ("subject", "second")]
             elif settings.use_subject_region:
                 subject_region = _region(settings, "subject")
             self._job = runner.start(
@@ -240,6 +252,8 @@ class WMOCAP_OT_capture(bpy.types.Operator):
                 packages=_path(prefs.packages) if prefs.packages.strip() else None,
                 model=_path(prefs.model), first=settings.first, last=settings.last, body_view=self._body_view,
                 gait_mode=self._gait_mode, subject_region=subject_region, subject_regions=subject_regions,
+                pair_mode=settings.pair_mode if self._capture_pair else None, region_tracks=region_tracks,
+                identities=(self._identity, self._second_identity) if self._capture_pair else None,
                 capture_orientation=settings.capture_orientation if subject_region and self._body_view == "auto" else "auto",
             )
             self._window_manager = context.window_manager
@@ -387,12 +401,18 @@ class WMOCAP_PT_capture(bpy.types.Panel):
         inputs.prop(settings, "last")
         inputs.prop(settings, "capture_pair")
         if settings.capture_pair:
+            inputs.prop(settings, "pair_mode")
+            if settings.pair_mode == "independent":
+                inputs.prop(settings, "region_tracks")
+            show_regions = settings.pair_mode == "shared" or not settings.region_tracks.strip()
             inputs.prop(settings, "identity")
             inputs.prop(settings, "role")
-            _draw_region(inputs, settings, "subject", "角色 1 · 首帧躯干范围")
+            if show_regions:
+                _draw_region(inputs, settings, "subject", "角色 1 · 首帧躯干范围")
             inputs.prop(settings, "second_identity")
             inputs.prop(settings, "second_role")
-            _draw_region(inputs, settings, "second", "角色 2 · 首帧躯干范围")
+            if show_regions:
+                _draw_region(inputs, settings, "second", "角色 2 · 首帧躯干范围")
         else:
             inputs.prop(settings, "use_subject_region")
             if settings.use_subject_region:

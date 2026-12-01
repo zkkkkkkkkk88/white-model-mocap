@@ -11,6 +11,7 @@ from mathutils import Vector
 
 from . import motion
 from .observations import MIN_CONFIDENCE
+from .pair_placement import hip_paths
 
 
 ROLES = ("primary", "secondary", "third", "fourth", "additional")
@@ -149,6 +150,116 @@ def _stage_pair(context, rigs, reports, layout, simultaneous):
     context.view_layer.update()
 
 
+def _surface_review(context, rigs, first, last):
+    """Screen the two staged meshes for intersecting surfaces at each source frame."""
+    try:
+        from collision_scan import geometry
+    except ModuleNotFoundError as error:
+        if error.name != "collision_scan":
+            raise
+        return {"status": "unavailable", "reason": "toolkit_missing_collision_scan"}
+    parts = [
+        [obj for obj in context.scene.objects if obj.type == "MESH" and not obj.hide_render
+         and (obj.parent == rig or obj.find_armature() == rig)]
+        for rig in rigs
+    ]
+    if not all(parts):
+        return {"status": "unavailable", "reason": "missing_character_meshes"}
+    ranges, pair_counts = [], {}
+    count = 0
+    for frame in range(first, last + 1):
+        context.scene.frame_set(frame + 1)
+        meshes = [[(obj.name, geometry(obj)["tree"]) for obj in group] for group in parts]
+        hits = [(a, b) for a, left in meshes[0] for b, right in meshes[1] if left.overlap(right)]
+        if hits:
+            count += 1
+            if ranges and ranges[-1][1] == frame - 1:
+                ranges[-1][1] = frame
+            else:
+                ranges.append([frame, frame])
+            for names in hits:
+                pair_counts[names] = pair_counts.get(names, 0) + 1
+    return {
+        "status": "checked", "scope": "inter_character_mesh_surfaces_at_source_frames",
+        "checked_frames": last - first + 1, "intersecting_frames": count, "source_ranges": ranges,
+        "mesh_pairs": [{"objects": list(names), "frames": total} for names, total in sorted(pair_counts.items())],
+    }
+
+
+def _stage_independent(context, rigs, reports, subjects, clip):
+    first, last, _, width, height, rate = clip
+    scene = context.scene
+    scene.frame_set(first + 1)
+    hips = ("thigh_fk.L", "thigh_fk.R")
+    rest_centers, torso_lengths, shoulder_widths = [], [], []
+    for rig in rigs:
+        left_hip, right_hip, left_shoulder, right_shoulder = (
+            rig.matrix_world @ rig.data.bones[name].head_local for name in hips + SHOULDERS
+        )
+        center = (left_hip + right_hip) * 0.5
+        rest_centers.append(center)
+        torso_lengths.append(((left_shoulder + right_shoulder) * 0.5 - center).length)
+        shoulder_widths.append((left_shoulder - right_shoulder).length)
+
+    paths, evidence = hip_paths(
+        [subject["samples"] for subject in subjects], width / height, rate, first, median(torso_lengths)
+    )
+    common_center = (rest_centers[0] + rest_centers[1]) * 0.5
+    if paths is None:
+        # Placing the first valid detections from different timestamps in one
+        # world frame manufactured overlaps in the old static fallback.
+        lane_half_width = median(shoulder_widths) * 1.5
+        for rig, center, lane in zip(rigs, rest_centers, (-lane_half_width, lane_half_width)):
+            rig.location.x += common_center.x + lane - center.x
+    else:
+        for n in range(first, last + 1):
+            scene.frame_set(n + 1)
+            for index, rig in enumerate(rigs):
+                a, b = (rig.pose.bones[name].head for name in hips)
+                actual = rig.matrix_world @ ((a + b) * 0.5)
+                target_x, target_z = paths[index][n - first]
+                delta = Vector(
+                    (common_center.x + target_x - actual.x, 0, common_center.z + target_z - actual.z)
+                )
+                if rig.parent:
+                    parent_space = rig.parent.matrix_world @ rig.matrix_parent_inverse
+                    delta = parent_space.to_3x3().inverted() @ delta
+                # Correct the evaluated hip, which may already move relative to
+                # the object inside the baked Action. Preserve the depth axis.
+                rig.location += delta
+                rig.keyframe_insert(data_path="location", frame=n + 1, group="Source hip translation")
+
+    surfaces = _surface_review(context, rigs, first, last)
+    for index, (rig, report) in enumerate(zip(rigs, reports, strict=True)):
+        info = {k: v for k, v in evidence.items() if k not in ("gaps", "observed_hip_frames")}
+        if paths is not None:
+            info.update(
+                gaps=evidence["gaps"][index], observed_hip_frames=evidence["observed_hip_frames"][index]
+            )
+        method = "source_hip_xy_on_template_xz" if paths is not None else "separate_preview_lanes"
+        report["semantic_role"] = rig["production_role"]
+        report["root_translation"] = method
+        report["pair_surface_review"] = surfaces
+        for frame_range in surfaces.get("source_ranges", []):
+            report["review_ranges"].append({
+                "control": "pair", "source_range": frame_range, "treatment": "review",
+                "reason": "inter_character_mesh_surfaces_intersect",
+            })
+        report["pair_layout"] = {
+            **info,
+            "method": method,
+            "other_identity": rigs[1 - index]["production_identity"],
+            "depth": "unchanged_from_template",
+            "camera_motion": "included_in_image_path" if paths is not None else "unknown",
+            "ground_height": "uncalibrated",
+            "inter_character_contacts": "manual",
+        }
+        note = bpy.data.texts[report["report_text"]]
+        note.clear()
+        note.write(json.dumps(report, ensure_ascii=False, indent=2))
+    context.view_layer.update()
+
+
 def bake_pair(context, *, toolkit, capture, identities, roles, sync_timeline, gait_mode="auto"):
     """Bake two new template rigs, rolling back both if either fails."""
     if (not isinstance(identities, (tuple, list)) or len(identities) != 2
@@ -182,7 +293,10 @@ def bake_pair(context, *, toolkit, capture, identities, roles, sync_timeline, ga
             for index, (subject, identity, role) in enumerate(zip(subjects, identities, roles, strict=True))
         ]
         rigs, reports = zip(*baked, strict=True)
-        _stage_pair(context, rigs, reports, layout, simultaneous)
+        if capture.get("pair_mode") == "independent":
+            _stage_independent(context, rigs, reports, subjects, clip)
+        else:
+            _stage_pair(context, rigs, reports, layout, simultaneous)
         return rigs, reports
     except BaseException:
         try:

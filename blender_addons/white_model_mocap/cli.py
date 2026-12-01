@@ -48,7 +48,8 @@ def _summary(report):
     result = {key: report[key] for key in fields}
     result.update(review_range_count=len(report["review_ranges"]),
                   detector_preprocess=report.get("detector_preprocess", "none"))
-    for key in ("subject_tracking", "wrist_support", "pair_layout", "pose_processing", "posture_handling",
+    for key in ("subject_tracking", "wrist_support", "pair_mode", "pair_layout", "pair_surface_review",
+                "pose_processing", "posture_handling",
                 "analysis_size", "sample_aspect_ratio", "orientation_search", "pose_guide", "clearance_scope"):
         if key in report:
             result[key] = report[key]
@@ -68,7 +69,11 @@ def main(argv):
     parser.add_argument("--role", required=True, choices=pair.ROLES)
     parser.add_argument("--subject-region", metavar="XMIN,YMIN,XMAX,YMAX",
                         help="Optional first-frame target torso rectangle, normalized 0–1 from upper left")
-    parser.add_argument("--second-identity", help="Distinct second character ID for a shared capture")
+    parser.add_argument("--second-identity", help="Distinct second character ID for a two-person capture")
+    parser.add_argument("--pair-mode", choices=runner.PAIR_MODES,
+                        help="Independent per-person capture (default) or legacy shared detection")
+    parser.add_argument("--region-tracks", type=Path,
+                        help="JSON with sparse full-body rectangles for two character IDs in source-frame coordinates")
     parser.add_argument("--second-role", choices=pair.ROLES,
                         help="Second character palette, defaults to secondary")
     parser.add_argument("--second-subject-region", metavar="XMIN,YMIN,XMAX,YMAX",
@@ -104,11 +109,13 @@ def main(argv):
         args.second_identity, args.second_role, args.second_subject_region,
     ))
     subject_regions = None
+    if (args.pair_mode or args.region_tracks) and not use_pair:
+        parser.error("--pair-mode 和 --region-tracks 需要 --second-identity")
     if args.pose_guide and (use_pair or args.target_rig):
         parser.error("--pose-guide 仅用于单人新建骨架")
     try:
         subject_region = runner.parse_subject_region(args.subject_region)
-        if use_pair:
+        if use_pair and (not args.region_tracks or subject_region is not None or args.second_subject_region is not None):
             subject_regions = runner.parse_subject_regions((subject_region, args.second_subject_region))
             subject_region = None
     except ValueError as error:
@@ -145,7 +152,8 @@ def main(argv):
     with runner.start(toolkit=toolkit, source=args.source, python=Path(python), packages=args.packages,
                       model=args.model, first=args.first, last=args.last, body_view=args.body_view,
                       gait_mode=args.gait_mode, subject_region=subject_region, capture_orientation=args.capture_orientation,
-                      subject_regions=subject_regions) as job:
+                      subject_regions=subject_regions, pair_mode=args.pair_mode, region_tracks=args.region_tracks,
+                      identities=(args.identity.strip(), args.second_identity.strip()) if use_pair else None) as job:
         job.process.wait()
         capture = job.result()
 

@@ -22,6 +22,7 @@ from .gait import complete_walk, settle_unobserved_legs
 from .joint_mesh import register_joint_meshes
 from .joint_limits import flex_axis, hinge_direction
 from .leg_clearance import LegClearance, calibrated_leg_parts
+from .partial_leg import thigh_weights
 from .pose_guide import PoseGuide, boundary_review
 from .observations import (
     LIMBS, MIN_CONFIDENCE, PARTS, guide_partial_hips, observations, rear_sample, weak_arm_directions,
@@ -153,7 +154,8 @@ def _visible_gait_leg(row, side, aperture):
 
 
 def solve_tracks(samples, rest, rest_rotations, source_start, rate, source_size, two_bone,
-                 body_view="auto", carry_hand="none", aperture=(0.0, 0.0, 1.0, 1.0), yaw_anchors=()):
+                 body_view="auto", carry_hand="none", aperture=(0.0, 0.0, 1.0, 1.0), yaw_anchors=(),
+                 partial_thighs=None):
     rear_view = body_view == "rear"
     posture = [torso_evidence(row, source_size) for row in samples]
     review_ranges = []
@@ -253,6 +255,8 @@ def solve_tracks(samples, rest, rest_rotations, source_start, rate, source_size,
             tracks[upper] = limit_steps(tracks[upper], max_step)
             tracks[lower] = limit_steps(tracks[lower], max_step)
         if kind == "leg":
+            if partial_thighs is not None and source_size:
+                partial_thighs[upper] = thigh_weights(samples, trusted[upper], side, source_size, aperture, rate)
             visible = [_visible_gait_leg(row, side, aperture) for row in samples]
             for part in (upper, lower):
                 trusted[part] = [a and b for a, b in zip(trusted[part], visible, strict=True)]
@@ -291,10 +295,13 @@ def write_action(context, rig, controls, capture, rate, body_view="auto", carry_
     rest = {part: rig.data.bones[bone.name] for part, bone in bones.items()}
     rest_rotations = {part: bone.matrix_local.to_quaternion() for part, bone in rest.items()}
     torso_origin = rest["torso"].head_local.copy()
+    partial_thighs = {} if capture.get("pair_mode") == "independent" else None
     tracks, review_ranges, trusted = solve_tracks(
         capture["samples"], rest, rest_rotations, source_start, rate, capture.get("analysis_size") or capture.get("source_size"),
         two_bone, body_view, carry_hand, capture.get("source_aperture", (0.0, 0.0, 1.0, 1.0)), yaw_anchors,
+        partial_thighs=partial_thighs,
     )
+    thigh_directions = {part: tracks[part].copy() for part in partial_thighs or ()}
     lift = source_torso_lift(capture, rest)
     posture_blocked = non_upright_mask(tracks["torso"], review_ranges, source_start)
     observed_legs = {part: tracks[part].copy() for part in LEG_PARTS} if any(posture_blocked) else None
@@ -318,6 +325,17 @@ def write_action(context, rig, controls, capture, rate, body_view="auto", carry_
             [("unresolved", "non_upright_occluded_leg") if block and not all(trusted[part][i] for part in LEG_PARTS)
              else None for i, block in enumerate(posture_blocked)], part="legs", source_start=source_start,
         ))
+    for part, weights in (partial_thighs or {}).items():
+        # Gait inference and relaxation use the complete chain. Recover the
+        # observed thigh when a doubtful ankle caused them to override it.
+        lower = part.replace("thigh", "shin")
+        uncertain = []
+        for i, weight in enumerate(weights):
+            if weight:
+                tracks[part][i] = blend(tracks[part][i], thigh_directions[part][i], weight)
+            uncertain.append(("unresolved", "observed_thigh_uncertain_distal_chain")
+                             if weight and not (trusted[part][i] and trusted[lower][i]) else None)
+        review_ranges.extend(posture_ranges(uncertain, part=lower, source_start=source_start))
     review_ranges.extend(ranges)
     offsets = stable_translation([offset + Vector((0, 0, rise))
                                   for offset, rise in zip(gait_offsets, lift, strict=True)], rate)

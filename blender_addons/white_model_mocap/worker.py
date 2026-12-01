@@ -84,18 +84,31 @@ def capture(request):
     coded_size = (info["video"]["width"], info["video"]["height"])
     subject = None
     dual = None
+    independent = None
     regions = request.get("subject_regions")
+    pair_mode = request.get("pair_mode", "independent")
+    region_tracks = request.get("region_tracks")
+    if region_tracks is not None and (regions is None or pair_mode != "independent"):
+        raise ValueError("全身范围轨迹仅用于双人逐人动捕")
     if regions is not None:
         if request.get("subject_region") is not None:
             raise ValueError("请分别使用单人范围或双人范围")
-        from subject_tracking import DualSubjectTracker
+        if pair_mode == "independent":
+            from independent_capture import IndependentPair
 
-        dual = DualSubjectTracker(regions, width, height, rate)
+            independent = IndependentPair(regions, width, height, rate, region_tracks, first, last)
+        elif pair_mode == "shared":
+            from subject_tracking import DualSubjectTracker
+
+            dual = DualSubjectTracker(regions, width, height, rate)
+        else:
+            raise ValueError("双人捕捉模式须为 independent 或 shared")
     elif request.get("subject_region") is not None:
         from subject_tracking import SubjectTracker
 
         subject = SubjectTracker(request["subject_region"], width, height, rate)
-    subjects = dual.tracks if dual is not None else (subject,)
+    pair = independent or dual
+    subjects = pair.tracks if pair is not None else (subject,)
     wrist_guards = [None] * len(subjects)
     if request.get("body_view", "auto") == "auto":
         from wrist_tracking import WristReacquisitionGuard
@@ -135,9 +148,18 @@ def capture(request):
             if not video.grab():
                 raise ValueError(f"无法读取源帧 {index}")
         with ExitStack() as detectors:
-            # Leave room for bystanders without making a second detection pass.
-            detection_slots = 4 if dual is not None else 2 if subject is not None else 1
-            solver = detectors.enter_context(detector(vision.RunningMode.VIDEO, detection_slots))
+            if independent is None:
+                detection_slots = 4 if dual is not None else 2 if subject is not None else 1
+                solver = detectors.enter_context(detector(vision.RunningMode.VIDEO, detection_slots))
+            else:
+                # Each track has its own VIDEO tracker, timestamp sequence and ROI.
+                private_solvers = [detectors.enter_context(detector(vision.RunningMode.VIDEO, 1)) for _ in subjects]
+
+            def detect_person(actor, crop):
+                rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+                image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                return pose_samples(private_solvers[actor].detect_for_video(image, timestamp_ms))
+
             crop_solver = None
 
             def detect_crop(crop):
@@ -170,11 +192,13 @@ def capture(request):
                 previous_ms = timestamp_ms
                 detection_frame = cv2.LUT(frame, lookup) if lookup is not None else frame
                 candidates = []
-                if resolved not in rotated:
+                if independent is None and resolved not in rotated:
                     rgb = cv2.cvtColor(detection_frame, cv2.COLOR_BGR2RGB)
                     result = solver.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), timestamp_ms)
                     candidates = pose_samples(result)
-                if probing and resolved is None:
+                if independent is not None:
+                    samples = independent.detect(detection_frame, index, detect_person)
+                elif probing and resolved is None:
                     native = subject.select(candidates, detection_frame, index)
                     proposals = {key: tracker.detect(detection_frame, index, detect_crop) for key, tracker in rotated.items()}
                     resolved = choose_orientation(region, width, height, native.sample if native is not None else None, proposals)
@@ -222,6 +246,8 @@ def capture(request):
         "detector_preprocess": "gamma_2_2" if lookup is not None else "none",
         "mediapipe_version": mp.__version__,
     }
+    if pair is not None:
+        metadata["pair_mode"] = pair_mode
     captures = [capture_track(metadata, samples, track, wrist_guard, request, rate)
                 for samples, track, wrist_guard in zip(tracks, subjects, wrist_guards, strict=True)]
     if rotated:
@@ -238,7 +264,7 @@ def capture(request):
             if resolved in rotated:
                 capture_result["subject_tracking"]["landmark_review_ranges"] = rotated[resolved].report().get(
                     "landmark_review_ranges", [])
-    return dict(metadata, subjects=captures) if dual is not None else captures[0]
+    return dict(metadata, subjects=captures) if pair is not None else captures[0]
 
 
 if __name__ == "__main__":

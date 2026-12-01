@@ -23,9 +23,10 @@ from .joint_mesh import register_joint_meshes
 from .joint_limits import flex_axis, hinge_direction
 from .leg_clearance import LegClearance, calibrated_leg_parts
 from .partial_leg import thigh_weights
+from .pair_facing import facing_schedule, masks_to_ranges, orient_chest, relabel_mask, relabel_rows
 from .pose_guide import PoseGuide, boundary_review
 from .observations import (
-    LIMBS, MIN_CONFIDENCE, PARTS, guide_partial_hips, observations, rear_sample, weak_arm_directions,
+    LEFT_RIGHT_PAIRS, LIMBS, MIN_CONFIDENCE, PARTS, guide_partial_hips, observations, rear_sample, weak_arm_directions,
 )
 from .rear_orientation import parse_yaw_anchors, stabilize_rear_orientation
 from .stabilize import angle, blend, centered_rotations, stabilize_track
@@ -155,7 +156,7 @@ def _visible_gait_leg(row, side, aperture):
 
 def solve_tracks(samples, rest, rest_rotations, source_start, rate, source_size, two_bone,
                  body_view="auto", carry_hand="none", aperture=(0.0, 0.0, 1.0, 1.0), yaw_anchors=(),
-                 partial_thighs=None):
+                 partial_thighs=None, facing_data=None):
     rear_view = body_view == "rear"
     posture = [torso_evidence(row, source_size) for row in samples]
     review_ranges = []
@@ -199,10 +200,24 @@ def solve_tracks(samples, rest, rest_rotations, source_start, rate, source_size,
     else:
         chest = limit_steps(chest, math.radians(540 / float(rate)))
         chest = centered_rotations(chest, rate, 0.11)
+    auto_chest = chest
+    if facing_data is not None:
+        facing, schedule, swaps, samples = facing_data
+        chest = orient_chest(auto_chest, schedule)
+        for i, swapped in enumerate(swaps):
+            if swapped:
+                for part in LIMBS:
+                    if part.endswith(".L"):
+                        right = part[:-1] + "R"
+                        frames[i][part], frames[i][right] = frames[i][right], frames[i][part]
+        review_ranges.extend({"control":"limbs","source_range":span,"treatment":"guided",
+                              "reason":"facing_guide_screen_side_relabel"} for span in masks_to_ranges(swaps,source_start))
+        review_ranges.extend({"control":"torso","source_range":[s["keys"][0]["frame"],s["keys"][-1]["frame"]],
+                              "treatment":"guided","reason":"source_facing_guide"} for s in facing)
     tracks["torso"] = chest
     # During missing head observations, hold the last head angle relative to the chest.
     head = [base.inverted() @ row["head"] if row["head"] is not None else None
-            for base, row in zip(chest, frames, strict=True)]
+            for base, row in zip(auto_chest, frames, strict=True)]
     neutral_head = Quaternion()
     head_limit = math.radians(95)
     head = [blend(neutral_head, value, head_limit / max(head_limit, angle(neutral_head, value)))
@@ -296,11 +311,23 @@ def write_action(context, rig, controls, capture, rate, body_view="auto", carry_
     rest_rotations = {part: bone.matrix_local.to_quaternion() for part, bone in rest.items()}
     torso_origin = rest["torso"].head_local.copy()
     partial_thighs = {} if capture.get("pair_mode") == "independent" else None
+    source_size = capture.get("analysis_size") or capture.get("source_size")
+    facing_data = None
+    if capture.get("facing_guide") is not None:
+        segments = capture["facing_guide"]
+        schedule = facing_schedule(segments, *capture["source_range"])
+        swaps = relabel_mask(capture["samples"], schedule, source_size)
+        corrected_samples = relabel_rows(capture["samples"], swaps, LEFT_RIGHT_PAIRS)
+        facing_data = segments, schedule, swaps, corrected_samples
     tracks, review_ranges, trusted = solve_tracks(
-        capture["samples"], rest, rest_rotations, source_start, rate, capture.get("analysis_size") or capture.get("source_size"),
+        capture["samples"], rest, rest_rotations, source_start, rate, source_size,
         two_bone, body_view, carry_hand, capture.get("source_aperture", (0.0, 0.0, 1.0, 1.0)), yaw_anchors,
-        partial_thighs=partial_thighs,
+        partial_thighs=partial_thighs, facing_data=facing_data,
     )
+    if facing_data is not None:
+        # Wrist holds and gait diagnostics below must read the same side
+        # assignment as the limb solver. Keep the worker's raw capture intact.
+        capture = {**capture, "samples": corrected_samples}
     thigh_directions = {part: tracks[part].copy() for part in partial_thighs or ()}
     lift = source_torso_lift(capture, rest)
     posture_blocked = non_upright_mask(tracks["torso"], review_ranges, source_start)

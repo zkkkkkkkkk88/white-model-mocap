@@ -14,7 +14,7 @@ from .stage_guide import load_stage_guide
 bl_info = {
     "name": "白模动捕",
     "description": "从单目视频本地识别人体动作，并生成白模骨骼动作",
-    "version": (0, 22, 0),
+    "version": (0, 23, 0),
     "blender": (5, 1, 0),
     "location": "3D 视图 > 侧栏 > 白模动捕",
     "category": "Animation",
@@ -92,8 +92,8 @@ class WMOCAP_Settings(bpy.types.PropertyGroup):
     )
     region_tracks: StringProperty(name="移动人物框", subtype="FILE_PATH",
                                   description="可选 JSON 文件，按角色 ID 读取原画面上的全身框")
-    stage_guide: StringProperty(name="地面与纵深校准", subtype="FILE_PATH",
-                                description="本镜头地面高度、各人的支撑区间和可选前后顺序")
+    stage_guide: StringProperty(name="地面、纵深与朝向校准", subtype="FILE_PATH",
+                                description="本镜头的支撑、前后顺序及按角色指定的朝向关键帧")
     use_subject_region: BoolProperty(
         name="指定目标人物", default=False,
         description="多人镜头中，用所选源片首帧的目标躯干范围指定待跟踪的人物",

@@ -40,6 +40,16 @@ class StageGuideTests(unittest.TestCase):
                     self.read()
                 self.data = original
 
+    def test_actor_calibration_can_be_used_without_ground_or_depth(self):
+        del self.data["depth"]
+        self.data["facing"] = {"B": [{"keys": [{"frame": 10, "yaw": 160}, {"frame": 15, "yaw": 185}]}]}
+        self.assertEqual(self.read(), self.data)
+        for tracks in ({}, {"": [{}]}, {"A": []}, {"A": "back"}):
+            with self.subTest(tracks=tracks):
+                self.data["facing"] = tracks
+                with self.assertRaises(ValueError):
+                    self.read()
+
 
 if __name__ == "__main__":
     unittest.main()

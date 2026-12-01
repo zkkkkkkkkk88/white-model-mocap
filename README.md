@@ -4,9 +4,45 @@ Blender 插件。从单机位视频提取一人或两人的身体动作，将结
 
 A Blender add-on for local, single-camera body motion capture. It turns video into editable Blender Actions on a compatible mannequin rig, with separate tracks for up to two people. The interface is in Chinese. Running this release requires an existing compatible White Model toolkit.
 
+## 校准转身时的正侧背（v0.23.0）
+
+单机位下，背对镜头的人可能被解成斜正面。先找同一段里能看清后脑、衣服正面或肩部轮廓的帧，再按角色 ID 给出朝向。人物眼带和胸条都保留模板原来的材质、形状及位置，转身后由自身遮挡决定是否可见。
+
+在「地面、纵深与朝向校准」的镜头 JSON 中增加 `facing`。帧号从 0 开始。每个区间至少两个键，区间外沿用自动结果。`blend_frames` 是区间两侧与原动作衔接所用的帧数。以下为字段示例。
+
+```json
+{
+  "schema_version": 1, "source_range": [0, 99],
+  "facing": {"P02": [{"blend_frames": 3, "keys": [
+    {"frame": 16, "yaw": 75}, {"frame": 25, "yaw": 175},
+    {"frame": 32, "yaw": 185}, {"frame": 43, "yaw": 100}
+  ]}]}
+}
+```
+
+`yaw` 单位为度，按模板世界坐标定义。0° 朝 −Y，+90° 朝 +X，180° 朝 +Y。使用斜机位时，须结合人物到实际相机的方向标注。对超过半圈或中途换向的动作，用可见中间帧说明经过哪一侧。出片后在相同机位复核眼、胸标识的可见范围、承重脚与举手所在的画面一侧。
+
+若原始检测在转身时丢了举起的手或折叠的腿，可在同一文件的 `limbs` 中按角色 ID 添加少量局部观测。每条轨道指定一个肢体（如 `arm.L`），以及机位的 `camera_yaw`、`camera_down`（度）、`pixels_per_unit`（该人物处每个世界单位的近似原片像素数）。关键帧 `points` 按近端关节、中间关节、末端关节填写原片像素坐标，画面左上角为原点。单机位看不出的纵深要结合邻帧判断，并在复核记录中保留这个假设。此引导在原模板骨长和肘膝活动范围内起效。
+
+例如，下面的左臂轨道用肩、肘、腕三个点校准抬手。每个键都要给出 `depth_signs`。两个符号依次描述肩到肘、肘到腕的方向，+1 表示远离相机，−1 表示靠近相机。若模型肩位与原片有偏移，可用 `projected_root` 填入同帧白模肩关节在同尺寸画面里的投影，以优先对齐腕的位置。腿部对应髋、膝、踝。`fade_in` 和 `fade_out` 的单位为源帧，范围分别位于首个键之前和最后一个键之后。
+
+```json
+{
+  "schema_version": 1, "source_range": [0, 99],
+  "limbs": {"P02": [{
+    "chain": "arm.L", "camera_yaw": 25, "camera_down": 6,
+    "pixels_per_unit": 92, "fade_in": 3, "fade_out": 3,
+    "keys": [
+      {"frame": 23, "points": [[519, 204], [497, 193], [491, 176]], "depth_signs": [1, -1]},
+      {"frame": 27, "points": [[521, 199], [486, 187], [499, 165]], "depth_signs": [1, -1]}
+    ]
+  }]}
+}
+```
+
 ## 地面支撑与人物前后关系（v0.22.0）
 
-双人逐人捕捉可使用一个镜头校准文件。先从原片确定地面、承重部位，记录能看出前后顺序的遮挡帧。在 Blender 的「地面与纵深校准」选择文件，后台命令可使用 `--stage-guide stage.json`。可单独设置 `ground` 或 `depth`。
+双人逐人捕捉可使用一个镜头校准文件。先从原片确定地面、承重部位，记录能看出前后顺序的遮挡帧。在 Blender 的镜头校准文件栏选择文件，后台命令可使用 `--stage-guide stage.json`。可单独设置 `ground` 或 `depth`。
 
 以下 0–149 源帧示例中，P1 始终至少有一脚着地。P2 从蹲姿过渡到坐地，第 140 帧起由臀部支撑。模板把足端包含在小腿网格内，用 `shin.L`、`shin.R` 指定两侧足端。两者同时列出时，以下沿较低的一侧作为支撑，另一脚可以抬起。给没有确认支撑的角色或区间留空，镜头内的离地位移会随原动作保留并接受地面穿入检查。
 

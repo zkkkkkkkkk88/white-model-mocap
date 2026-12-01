@@ -75,7 +75,7 @@ def main(argv):
                         help="Independent per-person capture (default) or legacy shared detection")
     parser.add_argument("--region-tracks", type=Path,
                         help="JSON with sparse full-body rectangles for two character IDs in source-frame coordinates")
-    parser.add_argument("--stage-guide", type=Path, help="Shot-specific support plane and optional front/back order")
+    parser.add_argument("--stage-guide", type=Path, help="Shot-specific support plane, depth order or actor headings")
     parser.add_argument("--second-role", choices=pair.ROLES,
                         help="Second character palette, defaults to secondary")
     parser.add_argument("--second-subject-region", metavar="XMIN,YMIN,XMAX,YMAX",

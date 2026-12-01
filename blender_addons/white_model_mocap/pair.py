@@ -290,6 +290,10 @@ def _stage_independent(context, rigs, reports, subjects, clip, stage_guide=None)
 
     ground = (stage_guide or {}).get("ground")
     depth = (stage_guide or {}).get("depth")
+    limbs = (stage_guide or {}).get("limbs")
+    if limbs:
+        from .pair_limb_guide import apply_limb_guides
+        limb_results = apply_limb_guides(context, rigs, first, last, limbs)
     support_results = {}
     if ground is not None:
         from .pair_ground import apply_ground
@@ -298,7 +302,8 @@ def _stage_independent(context, rigs, reports, subjects, clip, stage_guide=None)
         from .pair_depth import apply_depth
         depth_result = apply_depth(context, rigs, first, last, depth)
     floor = _make_ground(context, rigs, first, last, ground["height"]) if ground is not None else None
-    surfaces = _surface_review(context, rigs, first, last, check_self=ground is not None)
+    check_self = bool(ground or limbs or (stage_guide or {}).get("facing"))
+    surfaces = _surface_review(context, rigs, first, last, check_self=check_self)
     for index, (rig, report) in enumerate(zip(rigs, reports, strict=True)):
         info = {k: v for k, v in evidence.items() if k not in ("gaps", "observed_hip_frames")}
         if paths is not None:
@@ -325,6 +330,8 @@ def _stage_independent(context, rigs, reports, subjects, clip, stage_guide=None)
         }
         if stage_guide is not None:
             report["stage_calibration"] = {"guide": stage_guide}
+            if limbs and rig["production_identity"] in limb_results:
+                report["stage_calibration"]["limbs"] = limb_results[rig["production_identity"]]
             if ground is not None:
                 report["stage_calibration"].update(ground=support_results[rig["production_identity"]], floor_object=floor)
                 report["pair_layout"]["ground_height"] = ground["height"]
@@ -359,7 +366,18 @@ def bake_pair(context, *, toolkit, capture, identities, roles, sync_timeline, ga
     if stage_guide is not None:
         validate_stage_guide(stage_guide, *clip[:2])
         if capture.get("pair_mode") != "independent":
-            raise ValueError("地面与纵深校准需要匹配同一镜头的逐人捕捉")
+            raise ValueError("镜头校准需要匹配同一镜头的逐人捕捉")
+    facing = (stage_guide or {}).get("facing", {})
+    limbs = (stage_guide or {}).get("limbs")
+    if limbs:
+        from .pair_limb_guide import validate_limbs
+        validate_limbs(limbs, identities, *clip[:2])
+    if facing:
+        from .pair_facing import validate_facing
+        if facing.keys() - set(identities):
+            raise ValueError("facing 中的角色 ID 与当前双人捕捉不一致")
+        for segments in facing.values():
+            validate_facing(segments, *clip[:2])
     subjects, layout, simultaneous = _opening_layout(capture, clip)
     scene = context.scene
     frame = scene.frame_current, scene.frame_subframe
@@ -368,7 +386,9 @@ def bake_pair(context, *, toolkit, capture, identities, roles, sync_timeline, ga
     existing = set(bpy.data.user_map())
     try:
         baked = [
-            motion.bake(context, toolkit=toolkit, capture=subject, identity=identity, role=role,
+            motion.bake(context, toolkit=toolkit,
+                        capture={**subject, "facing_guide": facing[identity]} if identity in facing else subject,
+                        identity=identity, role=role,
                         sync_timeline=sync_timeline and index == 0, body_view="auto", gait_mode=gait_mode,
                         stabilize_arm_holds=True)
             for index, (subject, identity, role) in enumerate(zip(subjects, identities, roles, strict=True))

@@ -22,6 +22,7 @@ from .gait import complete_walk, settle_unobserved_legs
 from .joint_mesh import register_joint_meshes
 from .joint_limits import flex_axis, hinge_direction
 from .leg_clearance import LegClearance, calibrated_leg_parts
+from .pose_guide import PoseGuide, boundary_review
 from .observations import (
     LIMBS, MIN_CONFIDENCE, PARTS, guide_partial_hips, observations, rear_sample, weak_arm_directions,
 )
@@ -280,7 +281,7 @@ def smooth_chain(chest_track, uppers, lowers, rest_upper, rest_lower, rate, *, a
 def write_action(context, rig, controls, capture, rate, body_view="auto", carry_hand="none",
                  gait_mode="auto", yaw_anchors=(), arm_swing=1.0, forward_bent_hand="none",
                  clearance=None, leg_clearance=None, *, support_hand="none", support_frames=None,
-                 stabilize_arm_holds=False):
+                 stabilize_arm_holds=False, pose_guide=None):
     from production_pose import two_bone
 
     scene = context.scene
@@ -405,9 +406,20 @@ def write_action(context, rig, controls, capture, rate, body_view="auto", carry_
     previous = {}
     max_gap = max_length_error = max_deform_gap = 0.0
     unit_scale = Vector((1, 1, 1))
+    boundary_frames = set()
+    if pose_guide is not None:
+        boundary_frames = {pose_guide.frames[0], pose_guide.frames[-1] + 1}
+        boundary_frames = {n for n in boundary_frames if capture["source_range"][0] < n <= capture["source_range"][1]}
+        stature = max(bone.tail_local.z for bone in rest.values()) - min(bone.tail_local.z for bone in rest.values())
+    previous_boundary_pose = None
     for index, chest in enumerate(tracks["torso"]):
         frame = source_start + index + 1
         scene.frame_set(frame)
+        guide_pose = pose_guide.sample(frame - 1) if pose_guide is not None else None
+        if guide_pose is not None:
+            guide_positions, guide_rotations = guide_pose
+            world_to_rig = rig.matrix_world.inverted()
+            world_rotation_to_rig = rig.matrix_world.to_quaternion().inverted()
         for part, bone in bones.items():
             parent = PARENTS.get(part)
             if part in limb_rotations:
@@ -419,6 +431,10 @@ def write_action(context, rig, controls, capture, rate, body_view="auto", carry_
             position = (bones[parent].tail.copy() if parent else torso_origin
                         + chest @ (rest[part].head_local - torso_origin)
                         + offsets[index])
+            if guide_pose is not None:
+                rotation = world_rotation_to_rig @ guide_rotations[bone.name]
+                if not parent:
+                    position = world_to_rig @ guide_positions[bone.name]
             bone.matrix = Matrix.LocRotScale(position, rotation, unit_scale)
             quaternion = bone.rotation_quaternion
             if part in previous and quaternion.dot(previous[part]) < 0:
@@ -433,6 +449,16 @@ def write_action(context, rig, controls, capture, rate, body_view="auto", carry_
             joint = bones[parent].tail
             max_gap = max(max_gap, (joint - bones[part].head).length)
             max_deform_gap = max(max_deform_gap, (joint - joint_deformers[part].head).length)
+        source_frame = frame - 1
+        if source_frame in boundary_frames or source_frame + 1 in boundary_frames:
+            matrix = rig.matrix_world
+            pose = {part: (matrix @ bone.head, (matrix @ bone.matrix).to_quaternion().normalized())
+                    for part, bone in bones.items()}
+            if source_frame in boundary_frames:
+                finding = boundary_review(previous_boundary_pose, pose, source_frame, stature)
+                if finding:
+                    review_ranges.append(finding)
+            previous_boundary_pose = pose
     if not all(math.isfinite(value) and value <= 1e-4 for value in (max_gap, max_length_error, max_deform_gap)):
         raise ValueError(f"白模绑定检测失败：骨段误差 {max_length_error:.5g}，控制与变形关节误差 {max_gap:.5g}/{max_deform_gap:.5g}")
 
@@ -485,7 +511,7 @@ def action_target_clone(context, target, toolkit, controls):
 def bake(context, *, toolkit, capture, identity, role, sync_timeline, body_view="auto",
          carry_hand="none", gait_mode="auto", target_rig=None, rear_yaw_keys="",
          arm_swing=1.0, forward_bent_hand="none", support_hand="none", support_frames=None,
-         stabilize_arm_holds=False):
+         stabilize_arm_holds=False, pose_guide=None):
     scene = context.scene
     first, last = capture["source_range"]
     frame_count = capture["source_frame_count"]
@@ -512,6 +538,8 @@ def bake(context, *, toolkit, capture, identity, role, sync_timeline, body_view=
         raise ValueError("背向角度锚点须与持续背向模式一起使用")
     if target_rig is not None and sync_timeline:
         raise ValueError("现有骨架使用工程时间轴，请关闭同步源片时间轴")
+    if pose_guide is not None and target_rig is not None:
+        raise ValueError("世界空间姿态引导需要单人新建骨架")
     if not sync_timeline and (abs(scene.render.fps / scene.render.fps_base - float(rate)) > 0.001
                               or scene.frame_start > first + 1 or scene.frame_end < last + 1):
         raise ValueError("场景帧率或范围和源片不一致。请在制作工程中校准时间轴，或在新工程中启用同步")
@@ -542,11 +570,13 @@ def bake(context, *, toolkit, capture, identity, role, sync_timeline, body_view=
             leg_parts = parts
         clearance = ArmClearance(context, geometry_rig, parts, CONTROLS) if parts else None
         leg_clearance = LegClearance(context, geometry_rig, leg_parts, CONTROLS) if leg_parts else None
+        guide = (PoseGuide(pose_guide, capture, identity.strip(), rig, CONTROLS, PARENTS)
+                 if pose_guide is not None else None)
         action, ranges, gap, length_error, deform_gap, lift_frames, gait_report, support_report = write_action(
             context, rig, CONTROLS, capture, rate, body_view, carry_hand, gait_mode, yaw_anchors,
             arm_swing, forward_bent_hand, clearance, leg_clearance,
             support_hand=support_hand, support_frames=support_frames,
-            stabilize_arm_holds=stabilize_arm_holds,
+            stabilize_arm_holds=stabilize_arm_holds, pose_guide=guide,
         )
         action.name = f"白模动捕_{identity.strip()}_{first:05d}"
         ranges.extend((capture.get("subject_tracking") or {}).get("landmark_review_ranges", []))
@@ -589,6 +619,17 @@ def bake(context, *, toolkit, capture, identity, role, sync_timeline, body_view=
         }
         if support_report is not None:
             report["wrist_support"] = support_report
+        if guide is not None:
+            report["pose_guide"] = guide.report
+            report["pose_processing"] += "_with_manual_pose_guide"
+            report["root_translation"] = "world_pose_on_guide_interval"
+            report["clearance_scope"] = "automatic_pose_before_guide"
+            report["pose_guide"]["boundary_reviews"] = [row for row in ranges
+                                                       if row.get("reason") == "pose_guide_boundary_jump"]
+            report["review_ranges"].append({
+                "control": "full_body", "source_range": guide.report["source_range"],
+                "treatment": "guided", "reason": "manual_world_poses_check_scene_contacts",
+            })
         note = bpy.data.texts.new(f"白模动捕诊断_{identity.strip()}.json")
         report["report_text"] = note.name
         note.write(json.dumps(report, ensure_ascii=False, indent=2))

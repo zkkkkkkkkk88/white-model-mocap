@@ -49,7 +49,7 @@ def _summary(report):
     result.update(review_range_count=len(report["review_ranges"]),
                   detector_preprocess=report.get("detector_preprocess", "none"))
     for key in ("subject_tracking", "wrist_support", "pair_layout", "pose_processing", "posture_handling",
-                "analysis_size", "sample_aspect_ratio", "orientation_search"):
+                "analysis_size", "sample_aspect_ratio", "orientation_search", "pose_guide", "clearance_scope"):
         if key in report:
             result[key] = report[key]
     holds = [item for item in report["review_ranges"] if item.get("reason") == "observed_arm_hold"]
@@ -92,6 +92,8 @@ def main(argv):
     parser.add_argument("--gait-mode", choices=motion.GAIT_MODES, default="auto",
                         help="Complete off-screen legs when a walking rhythm can be established")
     parser.add_argument("--target-rig", help="Generate a detached Action for an existing calibrated rig")
+    parser.add_argument("--pose-guide", type=Path,
+                        help="Apply a same-rig artist-authored world-space pose guide within its source-frame interval")
     parser.add_argument("--model", required=True, type=Path)
     parser.add_argument("--python", type=Path)
     parser.add_argument("--packages", type=Path)
@@ -102,6 +104,8 @@ def main(argv):
         args.second_identity, args.second_role, args.second_subject_region,
     ))
     subject_regions = None
+    if args.pose_guide and (use_pair or args.target_rig):
+        parser.error("--pose-guide 仅用于单人新建骨架")
     try:
         subject_region = runner.parse_subject_region(args.subject_region)
         if use_pair:
@@ -157,7 +161,7 @@ def main(argv):
                                 carry_hand=args.carry_hand, gait_mode=args.gait_mode, target_rig=target_rig,
                                 rear_yaw_keys=args.rear_yaw_keys, arm_swing=args.arm_swing,
                                 forward_bent_hand=args.forward_bent_hand,
-                                support_hand=args.support_hand, support_frames=support_frames)
+                                support_hand=args.support_hand, support_frames=support_frames, pose_guide=args.pose_guide)
         summary = _summary(report)
     save_snapshot(output)
     summary["output"] = str(output)

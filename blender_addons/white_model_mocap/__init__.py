@@ -13,7 +13,7 @@ from . import motion, pair, runner
 bl_info = {
     "name": "白模动捕",
     "description": "从单目视频本地识别人体动作，并生成白模骨骼动作",
-    "version": (0, 19, 0),
+    "version": (0, 20, 0),
     "blender": (5, 1, 0),
     "location": "3D 视图 > 侧栏 > 白模动捕",
     "category": "Animation",
@@ -73,6 +73,8 @@ class WMOCAP_Preferences(bpy.types.AddonPreferences):
 
 class WMOCAP_Settings(bpy.types.PropertyGroup):
     source: StringProperty(name="源视频", subtype="FILE_PATH")
+    pose_guide: StringProperty(name="人工姿态引导", subtype="FILE_PATH",
+                               description="可选。同模板 FK 姿态 JSON，应用于首末标注之间")
     first: IntProperty(name="源起始帧", min=0,
                        description="镜头起始帧，源片首帧编号为 0")
     last: IntProperty(name="源结束帧", min=0,
@@ -217,6 +219,8 @@ class WMOCAP_OT_capture(bpy.types.Operator):
             self._arm_swing = settings.arm_swing
             self._gait_mode = settings.gait_mode
             use_existing = settings.existing_rig and not self._capture_pair
+            self._pose_guide = (_path(settings.pose_guide) if settings.pose_guide.strip()
+                                and not self._capture_pair and not use_existing else None)
             self._target_rig = context.active_object if use_existing else None
             if use_existing and (self._target_rig is None or self._target_rig.type != "ARMATURE"):
                 raise ValueError("请先选中已校准的白模骨架")
@@ -279,6 +283,7 @@ class WMOCAP_OT_capture(bpy.types.Operator):
                     rear_yaw_keys=self._rear_yaw_keys, arm_swing=self._arm_swing,
                     forward_bent_hand=self._forward_bent_hand,
                     support_hand=self._support_hand, support_frames=self._support_frames,
+                    pose_guide=self._pose_guide,
                 )
         except (OSError, RuntimeError, ValueError) as exc:
             _status = ("生成动作失败，错误见 Blender 提示", "ERROR")
@@ -395,6 +400,8 @@ class WMOCAP_PT_capture(bpy.types.Panel):
                 if settings.body_view == "auto":
                     inputs.prop(settings, "capture_orientation")
             inputs.prop(settings, "existing_rig")
+            if not settings.existing_rig:
+                inputs.prop(settings, "pose_guide")
             inputs.prop(settings, "identity")
             if not settings.existing_rig:
                 inputs.prop(settings, "role")

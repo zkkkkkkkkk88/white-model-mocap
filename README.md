@@ -4,7 +4,20 @@ Blender 插件。从单机位视频提取一人或两人的身体动作，将结
 
 A Blender add-on for local, single-camera body motion capture. It turns video into editable Blender Actions on a compatible mannequin rig, with separate tracks for up to two people. The interface is in Chinese. Running this release requires an existing compatible White Model toolkit.
 
-## v0.19.0 的动作处理
+## 遮挡段的人工姿态校正（v0.20.0）
+
+翻滚时，单目动捕可能同时丢失髋、膝和踝。看得出某个膝盖抬起时，可以在同模板的参考工程里摆好转折帧，再将这些姿态写进单人动捕动作。动作报告保留自动检测记录。引导覆盖的帧另行记录，供逐帧复核。这项功能需要人工参考姿态。
+
+1. 在参考工程中使用相同角色 ID 和同一套已校准的骨架。按源片帧号选择需要校正的区间。源片第 0 帧对应 Blender 第 1 帧。
+2. 用 Blender 从参考工程导出引导文件。例如以下命令保存源片第 36、40、44、49、53 帧的姿态。安装包解压后也可找到同名导出脚本。
+
+   ```powershell
+   blender -b --factory-startup --disable-autoexec '.\reference.blend' --python-exit-code 1 --python '.\blender_addons\white_model_mocap\export_pose_guide.py' -- --rig P01_rig --source '.\input.mp4' --frames '36,40,44,49,53' --output '.\roll-guide.json'
+   ```
+
+3. 运行下方单人捕捉命令时增加 `--pose-guide '.\roll-guide.json'`。校正区间的首尾取决于导出的第一帧和最后一帧。将首尾姿态与邻近动捕帧对齐，再检查接触、关节和进出区间时的连续性。遮挡部位的单目深度及家具接触仍需在成片机位复核。
+
+## 横卧识别与非方形像素输入（v0.19.0）
 
 单人在画面中横卧时，框出首帧的肩和髋，在面板的“目标姿态”选择头部位于画面左侧或右侧。自动模式也会在较宽的单人躯干框中试探朝向。插件旋转局部画面进行重检，再将图像点和三维点转回原坐标。不确定身份的帧记录为缺失。即使跟对人物，遮挡和极端透视仍可能导致髋、膝等关节错位。
 
@@ -27,7 +40,7 @@ A Blender add-on for local, single-camera body motion capture. It turns video in
 
 ## 安装
 
-1. 从 [v0.18.0 Release](https://github.com/zkkkkkkkkk88/white-model-mocap/releases/tag/v0.18.0) 下载 `white_model_mocap.zip`。运行需要现有的兼容白模复刻工具包，包含 `scripts/`、已校准的 `assets/rig_library/` 和其清单要求的原始模板。此次公开发布提供插件源码、安装 ZIP 和两条视频示例。
+1. 从 [GitHub 最新发布](https://github.com/zkkkkkkkkk88/white-model-mocap/releases/latest) 下载 `white_model_mocap.zip`。运行需要现有的兼容白模复刻工具包，包含 `scripts/`、已校准的 `assets/rig_library/` 和其清单要求的原始模板。
 2. 使用 Blender **5.1.2**。现有白模骨架库校验此版本及工具包内相关文件的指纹。将 [FFmpeg 中的 `ffprobe`](https://ffmpeg.org/download.html) 加入 `PATH`，在启动 Blender 前运行 `ffprobe -version` 确认可用。
 3. 用 Python 3.13 建立虚拟环境，安装 MediaPipe。MediaPipe 会安装 OpenCV 和 NumPy。模型在 [Google Pose Landmarker 官方页面](https://developers.google.com/edge/mediapipe/solutions/vision/pose_landmarker#models)选择 **Pose Landmarker (Full)**，保存为 `pose_landmarker_full.task`。
 
